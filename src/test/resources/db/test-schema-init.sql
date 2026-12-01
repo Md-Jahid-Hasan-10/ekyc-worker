@@ -1,0 +1,101 @@
+-- ---------------------------------------------------------------------------
+-- The schema and role bootstrap for the worker's integration tests.
+--
+-- This mirrors ekyc-platform-infra/init/01-schemas.sql (Jahid's task 1.2) for the
+-- schemas the worker owns plus the API-side schemas the worker must NOT reach.
+--
+-- It exists HERE, in the worker's test resources, because the integration test needs a
+-- database with the roles already in place before the Flyway migrations run. The
+-- production file is the single source of truth; this one is the test fixture that
+-- stands in for it until the two are reconciled.
+--
+-- The point of the fixture is the FOUR API-side schemas — auth, client, session and
+-- workflow. They exist so the test can prove the worker's role CANNOT read them.
+-- A schema that does not exist would produce "relation does not exist", which is a
+-- different failure from "permission denied for schema", and only the second one
+-- proves the boundary.
+--
+-- ORDER MATTERS: the roles come FIRST. `CREATE SCHEMA ... AUTHORIZATION <role>`
+-- fails with "role does not exist" if the role has not been created yet. This is
+-- the same ordering the production init script uses.
+-- ---------------------------------------------------------------------------
+
+-- ---------------------------------------------------------------------------
+-- The API's four schemas. The worker has no grant on any of them.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_auth_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA auth AUTHORIZATION ekyc_auth_app;
+GRANT USAGE ON SCHEMA auth TO ekyc_auth_app;
+
+CREATE ROLE ekyc_client_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA client AUTHORIZATION ekyc_client_app;
+GRANT USAGE ON SCHEMA client TO ekyc_client_app;
+
+CREATE ROLE ekyc_session_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA session AUTHORIZATION ekyc_session_app;
+GRANT USAGE ON SCHEMA session TO ekyc_session_app;
+
+CREATE ROLE ekyc_workflow_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA workflow AUTHORIZATION ekyc_workflow_app;
+GRANT USAGE ON SCHEMA workflow TO ekyc_workflow_app;
+
+-- ---------------------------------------------------------------------------
+-- The worker's nine capability schemas.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_document_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA document AUTHORIZATION ekyc_document_app;
+GRANT USAGE ON SCHEMA document TO ekyc_document_app;
+
+CREATE ROLE ekyc_ocr_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA ocr AUTHORIZATION ekyc_ocr_app;
+GRANT USAGE ON SCHEMA ocr TO ekyc_ocr_app;
+
+CREATE ROLE ekyc_face_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA face AUTHORIZATION ekyc_face_app;
+GRANT USAGE ON SCHEMA face TO ekyc_face_app;
+
+CREATE ROLE ekyc_screening_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA screening AUTHORIZATION ekyc_screening_app;
+GRANT USAGE ON SCHEMA screening TO ekyc_screening_app;
+
+CREATE ROLE ekyc_risk_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA risk AUTHORIZATION ekyc_risk_app;
+GRANT USAGE ON SCHEMA risk TO ekyc_risk_app;
+
+CREATE ROLE ekyc_notification_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA notification AUTHORIZATION ekyc_notification_app;
+GRANT USAGE ON SCHEMA notification TO ekyc_notification_app;
+
+CREATE ROLE ekyc_webhook_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA webhook AUTHORIZATION ekyc_webhook_app;
+GRANT USAGE ON SCHEMA webhook TO ekyc_webhook_app;
+
+CREATE ROLE ekyc_audit_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA audit AUTHORIZATION ekyc_audit_app;
+GRANT USAGE ON SCHEMA audit TO ekyc_audit_app;
+
+CREATE ROLE ekyc_branch_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA branch AUTHORIZATION ekyc_branch_app;
+GRANT USAGE ON SCHEMA branch TO ekyc_branch_app;
+
+-- ---------------------------------------------------------------------------
+-- The shared schema. Both deployables use it: the API owns the DDL (task 5.4),
+-- the worker gets INSERT and SELECT only.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_shared_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+CREATE SCHEMA shared AUTHORIZATION ekyc_shared_app;
+GRANT USAGE ON SCHEMA shared TO ekyc_shared_app;

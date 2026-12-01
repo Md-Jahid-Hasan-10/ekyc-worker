@@ -1,0 +1,282 @@
+package com.ekyc.worker.config;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Map;
+import javax.sql.DataSource;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.utility.MountableFile;
+
+/**
+ * Proves the worker's schema boundary against a real Postgres.
+ *
+ * <p>This is the worker-side counterpart to Jahid's {@code TenantIsolationIT} (task 3.6).
+ * It answers one question: <em>can the worker's role reach a schema it does not own?</em>
+ * The answer must be no, and it must be no because <strong>Postgres</strong> says no — not
+ * because the application is careful.
+ *
+ * <p>The assertions, in the order they matter:
+ *
+ * <ol>
+ *   <li>The audit schema's tables exist after the migrations run.
+ *   <li>{@code flyway_schema_history} exists in the audit schema.
+ *   <li>A table in the document schema does NOT appear in the audit schema.
+ *   <li>The worker CANNOT query the auth or workflow schema — "permission denied for
+ *       schema".
+ * </ol>
+ *
+ * <p>Assertion ④ is the one that matters. It connects as the worker's OWN role — not as
+ * superuser, not as the schema owner — because a superuser bypasses every check and the
+ * test would pass while the production connection fails.
+ */
+@Testcontainers
+class WorkerSchemaIsolationIT {
+
+    @Container
+    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
+            .withDatabaseName("ekyc")
+            .withUsername("ek_admin")
+            .withPassword("ek_admin")
+            // The roles and schemas come from the fixture, exactly as init/01-schemas.sql
+            // creates them in the real stack. The test fixture stands in for it.
+            .withCopyFileToContainer(
+                    MountableFile.forClasspathResource("db/test-schema-init.sql"),
+                    "/docker-entrypoint-initdb.d/10-test-schemas.sql");
+
+    private static final String APP_ROLE_PASSWORD = "ekyc_local_dev";
+
+    @BeforeAll
+    static void applyMigrations() {
+        // The migrations run as the OWNER (the superuser), because the application roles
+        // deliberately have no DDL rights. This mirrors what FlywayFactory does in
+        // production.
+        Flyway.configure()
+                .dataSource(ownerDataSource())
+                .locations("classpath:db/migration/audit")
+                .schemas("audit")
+                .defaultSchema("audit")
+                .createSchemas(false)
+                .load()
+                .migrate();
+
+        Flyway.configure()
+                .dataSource(ownerDataSource())
+                .locations("classpath:db/migration/document")
+                .schemas("document")
+                .defaultSchema("document")
+                .createSchemas(false)
+                .load()
+                .migrate();
+    }
+
+    /**
+     * The document schema's probe table — the TEST fixture, not the production table.
+     *
+     * <p>See {@code src/test/resources/db/migration/document/V1__create_document_probe.sql}
+     * for why it is a fixture and not task 8.7's {@code document.documents}.
+     */
+    private static final String DOCUMENT_PROBE_TABLE = "document_probe";
+
+    private static DataSource ownerDataSource() {
+        var dataSource = new org.springframework.jdbc.datasource.DriverManagerDataSource();
+        dataSource.setDriverClassName("org.postgresql.Driver");
+        dataSource.setUrl(POSTGRES.getJdbcUrl());
+        dataSource.setUsername(POSTGRES.getUsername());
+        dataSource.setPassword(POSTGRES.getPassword());
+        return dataSource;
+    }
+
+    @Test
+    @DisplayName("the audit schema's tables exist after the migrations run")
+    void auditTablesExist() throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+
+            ResultSet rs = statement.executeQuery(
+                    "SELECT table_name FROM information_schema.tables "
+                            + "WHERE table_schema = 'audit' AND table_name = 'audit_events'");
+            assertThat(rs.next())
+                    .as("audit.audit_events must exist after the audit migrations run")
+                    .isTrue();
+        }
+    }
+
+    @Test
+    @DisplayName("flyway_schema_history exists in the audit schema")
+    void flywayHistoryExistsInAuditSchema() throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+
+            ResultSet rs = statement.executeQuery(
+                    "SELECT table_name FROM information_schema.tables "
+                            + "WHERE table_schema = 'audit' AND table_name = 'flyway_schema_history'");
+            assertThat(rs.next())
+                    .as("flyway_schema_history must exist in the audit schema — the per-schema "
+                            + "Flyway instance must have written it there, not in `public`")
+                    .isTrue();
+        }
+    }
+
+    @Test
+    @DisplayName("a table in the document schema does not appear in the audit schema")
+    void documentTableDoesNotLeakIntoAuditSchema() throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+
+            // First: the probe table DOES exist in the document schema. If it did not, the
+            // negative assertion below would pass for the wrong reason.
+            ResultSet inDocument = statement.executeQuery(
+                    "SELECT table_name FROM information_schema.tables "
+                            + "WHERE table_schema = 'document' AND table_name = '"
+                            + DOCUMENT_PROBE_TABLE + "'");
+            assertThat(inDocument.next())
+                    .as("the document probe table must exist in the document schema — otherwise "
+                            + "the leakage assertion below would pass vacuously")
+                    .isTrue();
+
+            ResultSet inAudit = statement.executeQuery(
+                    "SELECT table_name FROM information_schema.tables "
+                            + "WHERE table_schema = 'audit' AND table_name = '"
+                            + DOCUMENT_PROBE_TABLE + "'");
+            assertThat(inAudit.next())
+                    .as("the document probe table must NOT appear in the audit schema — "
+                            + "one Flyway instance per schema is what keeps them apart")
+                    .isFalse();
+        }
+    }
+
+    @Test
+    @DisplayName("flyway_schema_history exists in the document schema too")
+    void flywayHistoryExistsInDocumentSchema() throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+
+            ResultSet rs = statement.executeQuery(
+                    "SELECT table_name FROM information_schema.tables "
+                            + "WHERE table_schema = 'document' AND table_name = 'flyway_schema_history'");
+            assertThat(rs.next())
+                    .as("each schema gets its OWN flyway_schema_history — the per-schema Flyway "
+                            + "instance writes it into the schema it migrated, not into `public`")
+                    .isTrue();
+        }
+    }
+
+    @Test
+    @DisplayName("the worker's audit role CANNOT query the auth schema")
+    void workerCannotQueryAuthSchema() {
+        assertThatThrownBy(() -> queryAsAppRole("ekyc_audit_app", "SELECT count(*) FROM auth.users"))
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .as("the failure must be a PERMISSION error, not 'relation does not exist' — "
+                                + "the second would mean the schema is missing, not protected")
+                        .contains("permission denied for schema"));
+    }
+
+    @Test
+    @DisplayName("the worker's audit role CANNOT query the workflow schema")
+    void workerCannotQueryWorkflowSchema() {
+        assertThatThrownBy(() -> queryAsAppRole("ekyc_audit_app", "SELECT count(*) FROM workflow.applications"))
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for schema"));
+    }
+
+    @Test
+    @DisplayName("the worker's audit role CANNOT query the session or client schemas either")
+    void workerCannotQuerySessionOrClientSchema() {
+        assertThatThrownBy(() -> queryAsAppRole("ekyc_audit_app", "SELECT count(*) FROM session.sessions"))
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage()).contains("permission denied for schema"));
+
+        assertThatThrownBy(() -> queryAsAppRole("ekyc_audit_app", "SELECT count(*) FROM client.clients"))
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage()).contains("permission denied for schema"));
+    }
+
+    @Test
+    @DisplayName("the worker role has NO bypassrls — the RLS policies apply to it")
+    void workerRoleDoesNotBypassRls() throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+
+            ResultSet rs = statement.executeQuery(
+                    "SELECT rolbypassrls FROM pg_roles WHERE rolname = 'ekyc_audit_app'");
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getBoolean("rolbypassrls"))
+                    .as("ekyc_audit_app must NOT bypass RLS")
+                    .isFalse();
+        }
+    }
+
+    @Test
+    @DisplayName("the audit role may SELECT and INSERT but NOT UPDATE or DELETE")
+    void auditTableIsAppendOnly() throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+
+            ResultSet rs = statement.executeQuery(
+                    "SELECT privilege_type FROM information_schema.role_table_grants "
+                            + "WHERE grantee = 'ekyc_audit_app' AND table_name = 'audit_events'");
+
+            StringBuilder granted = new StringBuilder();
+            while (rs.next()) {
+                granted.append(rs.getString("privilege_type")).append(" ");
+            }
+
+            assertThat(granted.toString())
+                    .as("the audit role must be able to INSERT and SELECT")
+                    .contains("INSERT")
+                    .contains("SELECT");
+            assertThat(granted.toString())
+                    .as("the audit table is append-only — tamper evidence depends on nobody "
+                            + "being able to UPDATE or DELETE a row")
+                    .doesNotContain("UPDATE")
+                    .doesNotContain("DELETE");
+        }
+    }
+
+    @Test
+    @DisplayName("the FlywayFactory builds one Flyway instance per worker schema")
+    void flywayFactoryBuildsOneInstancePerSchema() {
+        var properties = new SchemaDataSourceProperties();
+        properties.setUrl(POSTGRES.getJdbcUrl());
+        properties.setOwnerUsername(POSTGRES.getUsername());
+        properties.setOwnerPassword(POSTGRES.getPassword());
+
+        Map<String, DataSource> ownerDataSources = new SchemaDataSourceConfig()
+                .schemaOwnerDataSources(properties);
+        Map<String, Flyway> flyways = new FlywayFactory().schemaFlyways(ownerDataSources, properties);
+
+        assertThat(flyways.keySet())
+                .as("one Flyway instance per worker schema")
+                .containsExactlyInAnyOrder(
+                        "document", "ocr", "face", "screening", "risk",
+                        "notification", "webhook", "audit", "branch", "shared");
+    }
+
+    private Connection ownerConnection() throws SQLException {
+        return DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private void queryAsAppRole(String role, String sql) throws SQLException {
+        String url = "jdbc:postgresql://" + POSTGRES.getHost() + ":" + POSTGRES.getMappedPort(5432)
+                + "/" + POSTGRES.getDatabaseName();
+        try (Connection connection = DriverManager.getConnection(url, role, APP_ROLE_PASSWORD);
+                Statement statement = connection.createStatement()) {
+            statement.executeQuery(sql);
+        }
+    }
+}
