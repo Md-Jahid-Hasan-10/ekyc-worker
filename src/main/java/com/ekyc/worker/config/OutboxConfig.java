@@ -1,5 +1,6 @@
 package com.ekyc.worker.config;
 
+import com.ekyc.worker.common.ConsumerDedupService;
 import com.ekyc.worker.common.OutboxPublishJob;
 import com.ekyc.worker.common.OutboxPoller;
 import com.ekyc.worker.common.OutboxPublisher;
@@ -93,5 +94,25 @@ public class OutboxConfig {
     @Bean
     public Duration outboxClaimLease() {
         return OutboxPoller.DEFAULT_LEASE;
+    }
+
+    /**
+     * The dedup service every consumer in every module uses.
+     *
+     * <p><strong>It runs on the WRITER's DataSource, not the publisher's.</strong> The
+     * {@code shared} role has {@code INSERT} and {@code SELECT} on
+     * {@code shared.consumer_dedup} — which is exactly what the service needs: it inserts a
+     * row and it never updates or deletes one. The publisher's role has UPDATE on the outbox
+     * and no rights at all on the dedup table.
+     *
+     * <p><strong>Why this bean is in the outbox's configuration class.</strong> It is here
+     * because the dedup table and the outbox are both in the {@code shared} schema, and
+     * because the two are the two halves of one guarantee: the outbox delivers at-least-once,
+     * and the dedup service is what makes that safe for a consumer. Putting them together
+     * makes the relationship visible.
+     */
+    @Bean
+    public ConsumerDedupService consumerDedupService(JdbcTemplate sharedJdbcTemplate) {
+        return new ConsumerDedupService(sharedJdbcTemplate);
     }
 }
