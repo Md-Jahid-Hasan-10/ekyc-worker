@@ -1,0 +1,90 @@
+# The production profile.
+#
+# Every host comes from an ENVIRONMENT VARIABLE. There is no hardcoded host
+# and no default value for anything sensitive — a default in this file is a
+# secret in the repository.
+#
+# The `prod` profile REFUSES TO START with any mock or OSS provider
+# (MASTER.md §5 Rule 7, task 4.10). That guard is a component in the code, not
+# a setting in this file; the provider names below are the REAL ones, and the
+# guard fails the context if a mock is registered instead.
+
+spring:
+  config:
+    activate:
+      on-profile: prod
+
+  kafka:
+    bootstrap-servers: ${EKYC_KAFKA_BOOTSTRAP}
+    consumer:
+      group-id: ${EKYC_KAFKA_GROUP}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+    properties:
+      # TLS is not optional in production. SASL/PLAIN over an unencrypted
+      # connection would put every tenant's event on the wire in plaintext.
+      security.protocol: SASL_SSL
+      sasl.mechanism: ${EKYC_KAFKA_SASL_MECHANISM:PLAIN}
+      sasl.jaas.config: ${EKYC_KAFKA_SASL_JAAS_CONFIG}
+      ssl.truststore.location: ${EKYC_KAFKA_TRUSTSTORE_LOCATION}
+      ssl.truststore.password: ${EKYC_KAFKA_TRUSTSTORE_PASSWORD}
+
+  data:
+    redis:
+      host: ${EKYC_REDIS_HOST}
+      port: ${EKYC_REDIS_PORT:6379}
+      password: ${EKYC_REDIS_PASSWORD}
+      ssl:
+        enabled: true
+
+ekyc:
+  datasources:
+    # No default. If the variable is missing the worker fails to start, which
+    # is the correct outcome: it must not fall back to a local database.
+    url: ${EKYC_DB_URL}
+    password: ${EKYC_DB_PASSWORD}
+    owner-username: ${EKYC_DB_OWNER_USER}
+    owner-password: ${EKYC_DB_OWNER_PASSWORD}
+    maximum-pool-size: ${EKYC_DB_POOL_SIZE:5}
+
+  providers:
+    # The REAL providers. The guard asserts none of these is a mock and that
+    # no OSS provider is registered under the prod profile.
+    ocr:
+      name: ${EKYC_OCR_PROVIDER}
+      model-version: ${EKYC_OCR_MODEL_VERSION}
+    liveness:
+      name: ${EKYC_LIVENESS_PROVIDER}
+      model-version: ${EKYC_LIVENESS_MODEL_VERSION}
+    face-match:
+      name: ${EKYC_FACE_PROVIDER}
+      model-version: ${EKYC_FACE_MODEL_VERSION}
+    screening:
+      name: ${EKYC_SCREENING_PROVIDER}
+      model-version: ${EKYC_SCREENING_MODEL_VERSION}
+    email:
+      name: ${EKYC_EMAIL_PROVIDER}
+    sms:
+      name: ${EKYC_SMS_PROVIDER}
+
+  encryption:
+    master-key: ${EKYC_ENCRYPTION_MASTER_KEY}
+  jwt:
+    secret: ${EKYC_JWT_SECRET}
+
+  # Restrictive CORS. The worker serves no HTTP, so this is declarative only —
+  # but it is here so that the prod profile can never inherit the sandbox's
+  # permissive '*' by omission.
+  cors:
+    allowed-origins: ${EKYC_CORS_ALLOWED_ORIGINS}
+
+logging:
+  level:
+    root: INFO
+    com.ekyc: ${EKYC_LOG_LEVEL:INFO}
+  # No stack traces leaked to clients. The worker's logs are internal, but a
+  # stack trace in a log that ends up in an error response leaks table names,
+  # column names and query fragments.
+  pattern:
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%X{correlationId:-}] %logger{36} - %msg%n"

@@ -2,22 +2,27 @@ spring:
   application:
     name: ekyc-worker
 
-  # Postgres. The worker reaches the `shared` schema (outbox, consumer_dedup) plus the
-  # schemas of the modules it owns. It never reaches `client`, `session` or `workflow`
-  # directly — those are the API's.
-  datasource:
-    url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
-    username: ${EKYC_DB_USER:ekyc_worker_app}
-    password: ${EKYC_DB_PASSWORD:ekyc_local_dev}
-    hikari:
-      pool-name: ekyc-worker-pool
-      maximum-pool-size: 10
-      minimum-idle: 2
-      connection-timeout: 30000
+  # ---------------------------------------------------------------------------
+  # Flyway: DISABLED here on purpose.
+  #
+  # The migrations are per-schema — one Flyway instance per capability schema,
+  # each with its own locations, its own schema and its own DataSource. Spring
+  # Boot's autoconfiguration cannot express that: a single autoconfigured
+  # Flyway would use one datasource and one `locations` value for every schema.
+  #
+  # The beans are explicit — see com.ekyc.worker.config.FlywayFactory.
+  #
+  # A reviewer should be able to see WHY it is off. If this ever becomes `true`,
+  # the naive multi-schema migration runs and schemas silently skip.
+  # ---------------------------------------------------------------------------
+  flyway:
+    enabled: false
 
   jpa:
     hibernate:
-      # Flyway owns the schema. Hibernate must never write DDL.
+      # Flyway owns the schema. Hibernate must NEVER write DDL.
+      # `update` and `create` would let Hibernate diverge the schema from the
+      # migrations, and the RLS policies would be the first thing to go.
       ddl-auto: validate
     open-in-view: false
     properties:
@@ -27,26 +32,63 @@ spring:
           lob:
             non_contextual_creation: true
 
-  flyway:
-    enabled: false        # migrations are per-schema and applied by the schema owner
-    locations: classpath:db/migration
-
   kafka:
     bootstrap-servers: ${EKYC_KAFKA_BOOTSTRAP:localhost:9092}
     consumer:
       group-id: ${EKYC_KAFKA_GROUP:ekyc-worker}
       auto-offset-reset: earliest
+      # The container manages offset commits. MANUAL_IMMEDIATE ack mode means
+      # the offset is committed only after the handler has actually succeeded,
+      # so a message is never acknowledged before it was processed.
       enable-auto-commit: false
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
     properties:
+      # No Java type headers in the payload. They embed class names in the wire
+      # format, which couples it to the classpath and breaks a consumer built
+      # against a different contracts jar.
       spring.json.add.type.headers: false
 
   data:
     redis:
       host: ${EKYC_REDIS_HOST:localhost}
       port: ${EKYC_REDIS_PORT:6379}
+
+# ---------------------------------------------------------------------------
+# The per-schema datasources.
+#
+# ONE DATABASE, TEN ROLES. Every entry points at the same Postgres host and
+# the same database; only the username differs. The username IS the boundary —
+# the worker's role for the `audit` schema has no grant on `auth`, `client`,
+# `session` or `workflow`, so a query there fails with "permission denied for
+# schema". That failure is the architecture working.
+#
+# The schema order is the order the pools are created in.
+# ---------------------------------------------------------------------------
+ekyc:
+  datasources:
+    url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
+    password: ${EKYC_DB_PASSWORD:ekyc_local_dev}
+    owner-username: ${EKYC_DB_OWNER_USER:ek_admin}
+    owner-password: ${EKYC_DB_OWNER_PASSWORD:ek_admin}
+    maximum-pool-size: 5
+    minimum-idle: 1
+    connection-timeout-ms: 30000
+    # The usernames default to the `ekyc_<schema>_app` convention that
+    # init/01-schemas.sql creates. They are listed explicitly here so the
+    # boundary is visible in one place and cannot drift silently.
+    usernames:
+      document: ${EKYC_DB_USER_DOCUMENT:ekyc_document_app}
+      ocr: ${EKYC_DB_USER_OCR:ekyc_ocr_app}
+      face: ${EKYC_DB_USER_FACE:ekyc_face_app}
+      screening: ${EKYC_DB_USER_SCREENING:ekyc_screening_app}
+      risk: ${EKYC_DB_USER_RISK:ekyc_risk_app}
+      notification: ${EKYC_DB_USER_NOTIFICATION:ekyc_notification_app}
+      webhook: ${EKYC_DB_USER_WEBHOOK:ekyc_webhook_app}
+      audit: ${EKYC_DB_USER_AUDIT:ekyc_audit_app}
+      branch: ${EKYC_DB_USER_BRANCH:ekyc_branch_app}
+      shared: ${EKYC_DB_USER_SHARED:ekyc_shared_app}
 
 # The worker exposes NO HTTP port.
 #
