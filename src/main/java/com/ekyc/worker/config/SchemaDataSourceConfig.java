@@ -140,4 +140,49 @@ public class SchemaDataSourceConfig {
         schemaDataSources.forEach((schema, dataSource) -> templates.put(schema, new JdbcTemplate(dataSource)));
         return templates;
     }
+
+    /**
+     * The publisher's DataSource — the role that may UPDATE the outbox.
+     *
+     * <p><strong>Separate from the {@code shared} DataSource on purpose.</strong> The
+     * {@code shared} DataSource authenticates as {@code ekyc_shared_app}, which has
+     * {@code INSERT} and {@code SELECT} on {@code shared.outbox} and nothing else — the
+     * {@link com.ekyc.worker.common.OutboxWriter}'s role. The publisher needs to UPDATE a row
+     * to stamp {@code published_at}, and that is a different power.
+     *
+     * <p>One pool, one role, one set of rights. If the publisher shared the writer's pool,
+     * the writer's role would inherit the ability to modify and delete outbox rows, and a
+     * deleted outbox row is a deleted event with no trace that it was ever pending.
+     *
+     * <p>The role is created by Jahid in task 5.4 (hand-off H4): {@code USAGE} on the
+     * {@code shared} schema, {@code SELECT, UPDATE} on {@code shared.outbox}, no {@code DELETE},
+     * no DDL rights, and not the schema's owner.
+     */
+    @Bean
+    public DataSource outboxPublisherDataSource(SchemaDataSourceProperties properties) {
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setPoolName("ekyc-worker-outbox-publisher-pool");
+        dataSource.setJdbcUrl(properties.getUrl());
+        dataSource.setUsername(properties.getPublisherUsername());
+        dataSource.setPassword(properties.getPublisherPassword());
+        dataSource.setMaximumPoolSize(properties.getMaximumPoolSize());
+        dataSource.setMinimumIdle(properties.getMinimumIdle());
+        dataSource.setConnectionTimeout(properties.getConnectionTimeoutMs());
+        // The publisher works on shared.outbox, so its search path is the shared schema.
+        dataSource.setSchema("shared");
+        return dataSource;
+    }
+
+    /**
+     * The publisher's {@link JdbcTemplate}, over the publisher's DataSource.
+     *
+     * <p>Named distinctly from {@code sharedJdbcTemplate} so that no component can pick up
+     * the publisher's UPDATE rights by accident — a component that wants the outbox's writer
+     * rights asks for {@code sharedJdbcTemplate}, and one that wants the publisher's asks for
+     * {@code outboxPublisherJdbcTemplate}. The name says which power it is asking for.
+     */
+    @Bean
+    public JdbcTemplate outboxPublisherJdbcTemplate(DataSource outboxPublisherDataSource) {
+        return new JdbcTemplate(outboxPublisherDataSource);
+    }
 }
