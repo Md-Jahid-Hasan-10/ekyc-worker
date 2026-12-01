@@ -1,0 +1,79 @@
+spring:
+  application:
+    name: ekyc-worker
+
+  # Postgres. The worker reaches the `shared` schema (outbox, consumer_dedup) plus the
+  # schemas of the modules it owns. It never reaches `client`, `session` or `workflow`
+  # directly — those are the API's.
+  datasource:
+    url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
+    username: ${EKYC_DB_USER:ekyc_worker_app}
+    password: ${EKYC_DB_PASSWORD:ekyc_local_dev}
+    hikari:
+      pool-name: ekyc-worker-pool
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+
+  jpa:
+    hibernate:
+      # Flyway owns the schema. Hibernate must never write DDL.
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        default_schema: shared
+        jdbc:
+          lob:
+            non_contextual_creation: true
+
+  flyway:
+    enabled: false        # migrations are per-schema and applied by the schema owner
+    locations: classpath:db/migration
+
+  kafka:
+    bootstrap-servers: ${EKYC_KAFKA_BOOTSTRAP:localhost:9092}
+    consumer:
+      group-id: ${EKYC_KAFKA_GROUP:ekyc-worker}
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+    properties:
+      spring.json.add.type.headers: false
+
+  data:
+    redis:
+      host: ${EKYC_REDIS_HOST:localhost}
+      port: ${EKYC_REDIS_PORT:6379}
+
+# The worker exposes NO HTTP port.
+#
+# The worker has no servlet web stack at all, so there is no child management context and
+# no /actuator over HTTP. Health is exposed over JMX instead, which keeps the "this is not
+# a web application" rule intact while still giving the platform a way to probe it.
+#
+# If the deployment needs an HTTP probe, the right answer is a sidecar or a process-level
+# check — not spring-boot-starter-web on the worker.
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+    jmx:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when-authorized
+  health:
+    mail:
+      enabled: false
+
+logging:
+  level:
+    root: INFO
+    com.ekyc: ${EKYC_LOG_LEVEL:INFO}
