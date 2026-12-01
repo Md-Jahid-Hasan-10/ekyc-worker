@@ -81,6 +81,14 @@ class WorkerSchemaIsolationIT {
                 .migrate();
     }
 
+    /**
+     * The document schema's probe table — the TEST fixture, not the production table.
+     *
+     * <p>See {@code src/test/resources/db/migration/document/V1__create_document_probe.sql}
+     * for why it is a fixture and not task 8.7's {@code document.documents}.
+     */
+    private static final String DOCUMENT_PROBE_TABLE = "document_probe";
+
     private static DataSource ownerDataSource() {
         var dataSource = new org.springframework.jdbc.datasource.DriverManagerDataSource();
         dataSource.setDriverClassName("org.postgresql.Driver");
@@ -127,13 +135,41 @@ class WorkerSchemaIsolationIT {
         try (Connection connection = ownerConnection();
                 Statement statement = connection.createStatement()) {
 
-            ResultSet rs = statement.executeQuery(
+            // First: the probe table DOES exist in the document schema. If it did not, the
+            // negative assertion below would pass for the wrong reason.
+            ResultSet inDocument = statement.executeQuery(
                     "SELECT table_name FROM information_schema.tables "
-                            + "WHERE table_schema = 'audit' AND table_name = 'document_envelopes'");
-            assertThat(rs.next())
-                    .as("document.document_envelopes must NOT appear in the audit schema — "
+                            + "WHERE table_schema = 'document' AND table_name = '"
+                            + DOCUMENT_PROBE_TABLE + "'");
+            assertThat(inDocument.next())
+                    .as("the document probe table must exist in the document schema — otherwise "
+                            + "the leakage assertion below would pass vacuously")
+                    .isTrue();
+
+            ResultSet inAudit = statement.executeQuery(
+                    "SELECT table_name FROM information_schema.tables "
+                            + "WHERE table_schema = 'audit' AND table_name = '"
+                            + DOCUMENT_PROBE_TABLE + "'");
+            assertThat(inAudit.next())
+                    .as("the document probe table must NOT appear in the audit schema — "
                             + "one Flyway instance per schema is what keeps them apart")
                     .isFalse();
+        }
+    }
+
+    @Test
+    @DisplayName("flyway_schema_history exists in the document schema too")
+    void flywayHistoryExistsInDocumentSchema() throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+
+            ResultSet rs = statement.executeQuery(
+                    "SELECT table_name FROM information_schema.tables "
+                            + "WHERE table_schema = 'document' AND table_name = 'flyway_schema_history'");
+            assertThat(rs.next())
+                    .as("each schema gets its OWN flyway_schema_history — the per-schema Flyway "
+                            + "instance writes it into the schema it migrated, not into `public`")
+                    .isTrue();
         }
     }
 
