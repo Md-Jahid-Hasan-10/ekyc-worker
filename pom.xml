@@ -101,6 +101,8 @@
             installed locally yet:
 
                 (cd ../ekyc-common-contracts && ./mvnw clean install)
+            0.1.0 is the first released contract surface (task 2.9). A change to it from
+            here on is a breaking change for every consumer and gets its own version.
         -->
         <dependency>
             <groupId>com.ekyc</groupId>

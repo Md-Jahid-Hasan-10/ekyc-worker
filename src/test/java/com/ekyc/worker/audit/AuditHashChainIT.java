@@ -2,14 +2,32 @@ package com.ekyc.worker.audit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.ekyc.worker.common.TenantContext;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import javax.sql.DataSource;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
 
 /**
@@ -25,7 +43,7 @@ import org.testcontainers.utility.MountableFile;
  * <p><strong>So every case here tampers with a row and then asserts that verify() noticed.</strong>
  * The tamper is done as the schema OWNER, bypassing the application role — because the
  * application role has no UPDATE and no DELETE on the audit table, and that is the point.
- * The two defences are independent and both are proved: the GRANTS stop the ordinary
+ * The two defences are independent and both are proved here: the GRANTS stop the ordinary
  * path, and the CHAIN catches the privileged path.
  *
  * <p><strong>The hardest case is #5</strong> — a tamperer who updates a later event AND
@@ -35,34 +53,79 @@ import org.testcontainers.utility.MountableFile;
  * hash was not recomputed. That is the case that proves the chain really LINKS rather than
  * merely being internally consistent — and it is the reason the link is checked separately
  * from the row's own hash.
- *
- * <p><strong>The setup lives in {@link AuditChainTestSupport}</strong>, which also backs
- * {@link AuditHashChainConcurrencyIT}. One container, one set of roles, one tenant-context
- * wiring — so the two classes cannot drift apart in how they talk to the database.
  */
 @Testcontainers
-class AuditHashChainIT extends AuditChainTestSupport {
+class AuditHashChainIT {
+
+    @Container
+    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
+            .withDatabaseName("ekyc")
+            .withUsername("ek_admin")
+            .withPassword("ek_admin")
+            .withCopyFileToContainer(
+                    MountableFile.forClasspathResource("db/test-schema-init.sql"),
+                    "/docker-entrypoint-initdb.d/10-test-schemas.sql");
+
+    private static final String APP_ROLE_PASSWORD = "ekyc_local_dev";
+    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     /**
-     * The container THIS class owns.
+     * The audit consumer's DataSource.
      *
-     * <p>Each test class declares its own, because Testcontainers stops a static
-     * container when the class that declared it finishes. A shared one would be shut
-     * down by whichever class finished first.
+     * <p><strong>ONE instance, shared by everything.</strong> This is not a style choice.
+     * Spring binds a transaction's connection to the DataSource INSTANCE, so a template
+     * built on a different instance than the transaction manager would use a different
+     * connection — and the tenant context, which is set through {@code set_config} on the
+     * connection it runs on, would land on a connection the INSERT never uses. The INSERT
+     * would then be denied by the RLS policy with "new row violates row-level security
+     * policy", and the failure would look like a policy problem rather than a wiring one.
      */
-    @Container
-    static final PostgreSQLContainer<?> POSTGRES =
-            new PostgreSQLContainer<>("postgres:16-alpine")
-                    .withDatabaseName("ekyc")
-                    .withUsername("ek_admin")
-                    .withPassword("ek_admin")
-                    .withCopyFileToContainer(
-                            MountableFile.forClasspathResource("db/test-schema-init.sql"),
-                            "/docker-entrypoint-initdb.d/10-test-schemas.sql");
+    private static DataSource auditConsumerDataSource;
+
+    private static synchronized DataSource auditConsumerDataSource() {
+        if (auditConsumerDataSource == null) {
+            var dataSource = new DriverManagerDataSource();
+            dataSource.setDriverClassName("org.postgresql.Driver");
+            dataSource.setUrl(POSTGRES.getJdbcUrl());
+            dataSource.setUsername("ekyc_audit_consumer");
+            dataSource.setPassword(APP_ROLE_PASSWORD);
+            auditConsumerDataSource = dataSource;
+        }
+        return auditConsumerDataSource;
+    }
+
+    private static JdbcTemplate auditConsumerJdbcTemplate() {
+        return new JdbcTemplate(auditConsumerDataSource());
+    }
+
+    private static TransactionTemplate transactionTemplate() {
+        return new TransactionTemplate(new DataSourceTransactionManager(auditConsumerDataSource()));
+    }
+
+    private static AuditService auditService() {
+        return new AuditService(auditConsumerJdbcTemplate(), new AuditHashChain(MAPPER));
+    }
 
     @BeforeAll
-    static void pointHelpersAtThisContainersDatabase() {
-        useContainer(POSTGRES);
+    static void applyMigrations() {
+        Flyway.configure()
+                .dataSource(ownerDataSource())
+                .locations("classpath:db/migration/audit")
+                .schemas("audit")
+                .defaultSchema("audit")
+                .createSchemas(false)
+                .load()
+                .migrate();
+    }
+
+    @BeforeEach
+    void clearTheTable() {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("TRUNCATE audit.audit_events");
+        } catch (SQLException e) {
+            throw new AssertionError(e);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -247,5 +310,206 @@ class AuditHashChainIT extends AuditChainTestSupport {
                         + "everybody's, and would not survive a tenant's deletion")
                 .isTrue();
         assertThat(resultB.verifiedCount()).isEqualTo(10);
+    }
+
+    // ---------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------
+
+    /**
+     * Appends ten events for one tenant, in one transaction.
+     *
+     * <p>One transaction, so the test does not depend on the writer's own transaction
+     * boundaries — the appender here is the CALLER's transaction, exactly as the listener
+     * does it.
+     */
+    private void appendTenEvents(UUID clientId) {
+        transactionTemplate().executeWithoutResult(status -> {
+            setTenantContext(clientId);
+            for (int i = 0; i < 10; i++) {
+                new AuditService(auditConsumerJdbcTemplate(), new AuditHashChain(MAPPER))
+                        .append(event(clientId, i));
+            }
+        });
+    }
+
+    /**
+     * Appends one event in its own transaction.
+     */
+    private void appendEvent(UUID clientId) {
+        transactionTemplate().executeWithoutResult(status -> {
+            setTenantContext(clientId);
+            new AuditService(auditConsumerJdbcTemplate(), new AuditHashChain(MAPPER))
+                    .append(event(clientId, 0));
+        });
+    }
+
+    /**
+     * Sets the tenant context on the transaction's own connection.
+     *
+     * <p><strong>This is not optional.</strong> The audit table has FORCE ROW LEVEL
+     * SECURITY with the canonical tenant policy, so an INSERT without the tenant context
+     * is DENIED by the database: "new row violates row-level security policy". The listener
+     * sets the context before it writes (see {@link AuditEventListener#store}), and the
+     * test must do the same — otherwise the test would be exercising a write that the
+     * product is not allowed to make.
+     */
+    private void setTenantContext(UUID clientId) {
+        new TenantContext(auditConsumerJdbcTemplate()).setClientId(clientId);
+    }
+
+    /**
+     * Verifies a tenant's chain, with the tenant context set.
+     *
+     * <p><strong>The verification needs the tenant context too.</strong> The audit table's
+     * policy is default-deny, so a verification that did not establish the tenant would
+     * read NO rows — and would report "valid" over an empty chain. That is the worst
+     * possible failure for a verification: a silent false pass. So the context is set
+     * first, exactly as the writer sets it.
+     */
+    private AuditService.VerificationResult verify(UUID clientId, long from, long to) {
+        return transactionTemplate().execute(status -> {
+            status.setRollbackOnly();
+            setTenantContext(clientId);
+            return auditService().verify(clientId, from, to);
+        });
+    }
+
+    /**
+     * An event to write.
+     *
+     * <p>The payload's keys are inserted in a NON-sorted order on purpose, and in a
+     * different order each time — so that a writer which hashed the payload's RAW key
+     * order would produce a different hash than the canonical form, and the verification
+     * would fail. The canonicalisation is what makes the hash stable.
+     */
+    private AuditEvent event(UUID clientId, int index) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("zeta", "last");
+        payload.put("alpha", index);
+        payload.put("middle", Map.of("nested", "value"));
+
+        return new AuditEvent(
+                UUID.randomUUID(),
+                "DOCUMENT_UPLOADED",
+                clientId,
+                "USER",
+                "user-42",
+                "corr-" + UUID.randomUUID(),
+                Instant.parse("2026-12-01T10:15:00Z").plusSeconds(index),
+                payload);
+    }
+
+    /**
+     * Runs a statement as the schema OWNER — the privileged path a tamperer would use.
+     */
+    private void tamper(String sql) {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+            statement.executeUpdate(sql);
+        } catch (SQLException e) {
+            throw new AssertionError("the tamper statement failed: " + sql, e);
+        }
+    }
+
+    /**
+     * Recomputes one event's own hash over its (altered) contents.
+     *
+     * <p>This is the forgery of case 5: the row is made internally consistent. The
+     * {@code previous_hash} is deliberately left alone — a tamperer who recomputed the
+     * whole chain would be rewriting every subsequent event too, which is a different
+     * (and much larger) operation than the one the chain is designed to catch.
+     */
+    private void recomputeEventHash(UUID clientId, long sequenceNumber) {
+        AuditHashChain chain = new AuditHashChain(MAPPER);
+
+        String[] row = ownerQueryForRow(
+                "SELECT sequence_number, client_id, event_type, actor_type, actor_id, "
+                        + "payload::text, to_char(occurred_at AT TIME ZONE 'UTC', "
+                        + "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), previous_hash "
+                        + "FROM audit.audit_events "
+                        + "WHERE client_id = '" + clientId + "' AND sequence_number = "
+                        + sequenceNumber);
+
+        // The timestamp must be read the way the VERIFIER reads it — as an Instant and
+        // then rendered by Instant.toString().
+        //
+        // This matters, and it is not a detail. A timestamptz column's TEXT form is
+        // Postgres's rendering ("2026-12-01 10:15:01+00"), which is a DIFFERENT string
+        // from Instant.toString() ("2026-12-01T10:15:01Z"). A forger who computed the
+        // hash over the column's text form would produce a hash that does not match what
+        // the verifier computes — so the forgery would be detected as a broken OWN hash at
+        // event 7 rather than as a broken LINK at event 8, and the test would be proving
+        // something weaker than it claims.
+        //
+        // The forger is assumed to know the hash formula exactly. So it reads the
+        // timestamp the same way the verifier does.
+        Instant occurredAt = Instant.parse(row[6]);
+
+        String recomputed = chain.eventHash(
+                row[7],
+                UUID.fromString(row[1]),
+                Long.parseLong(row[0]),
+                row[2],
+                row[3],
+                row[4],
+                // The stored payload is re-canonicalised, exactly as the verifier does it.
+                // The forger is assumed to know how the hash is computed — otherwise the
+                // case proves nothing.
+                chain.canonicaliseStoredPayload(row[5]),
+                occurredAt.toString());
+
+        tamper("UPDATE audit.audit_events SET event_hash = '" + recomputed
+                + "' WHERE client_id = '" + clientId + "' AND sequence_number = " + sequenceNumber);
+    }
+
+    private List<Long> ownerQueryForList(String sql, Class<Long> type) {
+        List<Long> values = new ArrayList<>();
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement();
+                var rs = statement.executeQuery(sql)) {
+            while (rs.next()) {
+                values.add(rs.getLong(1));
+            }
+        } catch (SQLException e) {
+            throw new AssertionError(e);
+        }
+        return values;
+    }
+
+    private String[] ownerQueryForRow(String sql) {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement();
+                var rs = statement.executeQuery(sql)) {
+            if (!rs.next()) {
+                throw new AssertionError("no row for: " + sql);
+            }
+            String[] values = new String[8];
+            for (int i = 0; i < 8; i++) {
+                values[i] = rs.getString(i + 1);
+            }
+            return values;
+        } catch (SQLException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static DataSource ownerDataSource() {
+        var dataSource = new DriverManagerDataSource();
+        dataSource.setDriverClassName("org.postgresql.Driver");
+        dataSource.setUrl(POSTGRES.getJdbcUrl());
+        dataSource.setUsername(POSTGRES.getUsername());
+        dataSource.setPassword(POSTGRES.getPassword());
+        return dataSource;
+    }
+
+    private static Connection ownerConnection() throws SQLException {
+        return DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private static Connection auditConsumerConnection() throws SQLException {
+        return DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), "ekyc_audit_consumer", APP_ROLE_PASSWORD);
     }
 }
