@@ -272,7 +272,7 @@ class AuditEventListenerIT {
 
         AuditEventWriter countingWriter = event -> {
             writes.incrementAndGet();
-            new AuditEventWriterImpl(auditConsumerJdbcTemplate(), MAPPER).append(event);
+            new AuditService(auditConsumerJdbcTemplate(), new AuditHashChain(MAPPER)).append(event);
         };
 
         String topic = uniqueTopic();
@@ -740,7 +740,7 @@ class AuditEventListenerIT {
 
         AuditEventWriter writer = override != null
                 ? override
-                : new AuditEventWriterImpl(jdbc, MAPPER);
+                : new AuditService(jdbc, new AuditHashChain(MAPPER));
 
         AuditEventListener listener = new AuditEventListener(
                 new ConsumerDedupService(jdbc),
