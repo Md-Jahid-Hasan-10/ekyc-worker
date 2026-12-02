@@ -92,6 +92,15 @@
             The shared vocabulary. This is installed locally with `mvn clean install` in
             ekyc-common-contracts (decision D4 — there is no artifact registry).
 
+            0.1.0 is the PUBLISHED version (task 2.9, "Publish 0.1.0 — and fix the two defects
+            the publish proof found"). The snapshot is gone: the contracts library is
+            finalised, so the worker can use the real EventEnvelope and Actor types instead
+            of reading the envelope reflectively.
+
+            If the build cannot resolve this artifact, the contracts jar has not been
+            installed locally yet:
+
+                (cd ../ekyc-common-contracts && ./mvnw clean install)
             0.1.0 is the first released contract surface (task 2.9). A change to it from
             here on is a breaking change for every consumer and gets its own version.
         -->

@@ -366,4 +366,40 @@ public class DltErrorHandlerConfig {
         props.put(JsonDeserializer.USE_TYPE_INFO_HEADERS, false);
         return props;
     }
+
+    /**
+     * The deserialization properties for a consumer that KNOWS its envelope type.
+     *
+     * <p><strong>Same wrapper, same error behaviour — only the target type differs.</strong>
+     * The {@link ErrorHandlingDeserializer} is still the outermost deserializer, so a payload
+     * that is not a valid envelope still arrives at the listener as a null with the raw
+     * bytes and the exception in the record's headers, and still reaches the dead-letter
+     * topic rather than sticking the partition. That behaviour is what the DLT path is
+     * built on, and it does not change here.
+     *
+     * <p><strong>Why the target type is now known.</strong> The contracts jar is published
+     * (task 2.9), so the audit consumer deserializes straight into
+     * {@link com.ekyc.contracts.envelope.EventEnvelope} instead of a JSON tree it has to
+     * walk by hand. A payload whose shape does not match the contract then fails in the
+     * deserializer, where the error handler can classify it as a poison message, instead of
+     * failing later in the listener with a {@code ClassCastException} or a missing-field
+     * error that reads like a bug.
+     *
+     * <p><strong>Why the dead-letter republish still works.</strong> The
+     * {@link DltValueSerializer} writes a {@code byte[]} — the raw bytes of a failed
+     * deserialization — to the wire verbatim, so the dead-letter message's payload is
+     * byte-for-byte the original whatever the target type was.
+     *
+     * @param targetType the type the consumer expects
+     * @return the consumer deserialization properties
+     */
+    public Map<String, Object> typedConsumerDeserializerProperties(Class<?> targetType) {
+        Map<String, Object> props = new HashMap<>();
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ErrorHandlingDeserializer.class);
+        props.put(ErrorHandlingDeserializer.VALUE_DESERIALIZER_CLASS, JsonDeserializer.class);
+        props.put(JsonDeserializer.VALUE_DEFAULT_TYPE, targetType.getName());
+        // No type headers on this platform, so the target type is always the answer.
+        props.put(JsonDeserializer.USE_TYPE_INFO_HEADERS, false);
+        return props;
+    }
 }
