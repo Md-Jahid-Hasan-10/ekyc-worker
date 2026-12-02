@@ -229,11 +229,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The repository path is LOWERCASED. GHCR requires it: the owner name here is
+      # `Md-Jahid-Hasan-10`, which has capitals, and buildx rejects the whole tag with
+      #
+      #     repository name must be lowercase
+      #
+      # A registry path is not case-sensitive in the way a GitHub repository name is —
+      # GHCR stores it lowercased anyway — so lowercasing is the correct spelling, not a
+      # workaround. The image lands at ghcr.io/md-jahid-hasan-10/ekyc-worker/ekyc-worker.
+      #
+      # GitHub does NOT lowercase `github.repository_owner` for you — it is the owner
+      # name exactly as written. There is no `toLowerCase` in the expression language
+      # either, so the path is lowercased by the shell and written to the environment.
+      # A `run:` step's stdout is not automatically in the environment, so the value is
+      # written to $GITHUB_ENV, which IS.
+      - name: Lowercase the registry path
+        shell: bash
+        run: |
+          echo "REGISTRY_PATH=${GITHUB_REPOSITORY,,}/$IMAGE_NAME" >> "$GITHUB_ENV"
+
       - name: Tag and push
         uses: docker/build-push-action@v6
         with:
           context: ekyc-worker
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
-            ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:latest
+            ghcr.io/${{ env.REGISTRY_PATH }}:${{ github.sha }}
+            ghcr.io/${{ env.REGISTRY_PATH }}:latest
