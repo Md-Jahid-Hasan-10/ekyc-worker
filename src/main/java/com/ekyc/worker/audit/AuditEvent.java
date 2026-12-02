@@ -7,21 +7,28 @@ import java.util.UUID;
 /**
  * One audit event, as the listener read it off the wire.
  *
- * <p><strong>Why this is a record rather than a map.</strong> The listener reads nine fields
- * out of the envelope reflectively — the envelope type does not exist yet (hand-off H1), so
- * this is the only shape that can be built. Once the field values are in hand, they are
- * copied into this record, and from that point on the code works with named accessors. A
- * {@code Map<String, Object>} would leave every downstream reader to guess what a
- * {@code String} in a map was supposed to be, and a typo in a key would be a {@code null}
- * rather than a compile error.
+ * <p><strong>Why this is a record rather than the envelope itself.</strong> The envelope
+ * ({@code com.ekyc.contracts.envelope.EventEnvelope}) is the wire shape: it carries the
+ * payload as a Jackson {@code JsonNode}, and it says nothing about the audit table's
+ * columns. This record is the STORED shape: named accessors, the actor already flattened,
+ * and the payload already a plain map. Keeping the two apart means a change to the wire
+ * format cannot silently move a column, and a change to the table cannot break the
+ * consumer's deserialisation.
  *
  * <p><strong>The actor.</strong> The envelope's {@code actor} field is an object with a
  * {@code type} and an {@code id} (decision D18). The audit table has {@code actor_type} and
  * {@code actor_id} as separate columns, so the actor is flattened here — once, at the edge,
  * where the wire shape meets the column shape.
  *
+ * <p><strong>The actor's id is a String, not a UUID.</strong> That is the contract's own
+ * type — {@code Actor(ActorType type, String id)} — and the audit table's {@code actor_id}
+ * column is {@code text} for the same reason. An actor can be a customer id, a staff id, a
+ * service name or the name of a rule, and those are not all UUIDs. Parsing the id as a UUID
+ * would reject a legitimate {@code "user-42"} as a poison message and send it to the
+ * dead-letter topic, so the id is carried as the text it is.
+ *
  * @param eventId      the envelope's {@code eventId} — the idempotency key
- * @param eventType    the envelope's {@code eventType}, e.g. {@code DOCUMENT_UPLOADED}
+ * @param eventType    the envelope's {@code eventType}, e.g. {@code document.uploaded}
  * @param clientId     the envelope's {@code clientId} — the tenant
  * @param actorType    the actor's type, e.g. {@code USER}, {@code SERVICE} or {@code SYSTEM}
  * @param actorId      the actor's id; may be {@code null} for a {@code SYSTEM} actor
@@ -34,7 +41,7 @@ public record AuditEvent(
         String eventType,
         UUID clientId,
         String actorType,
-        UUID actorId,
+        String actorId,
         String correlationId,
         Instant occurredAt,
         Map<String, Object> payload) {

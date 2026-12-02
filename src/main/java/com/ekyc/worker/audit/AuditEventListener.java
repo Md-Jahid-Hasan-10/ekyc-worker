@@ -1,12 +1,15 @@
 package com.ekyc.worker.audit;
 
+import com.ekyc.contracts.envelope.EventEnvelope;
 import com.ekyc.worker.common.ConsumerDedupService;
 import com.ekyc.worker.common.CorrelationIdHolder;
 import com.ekyc.worker.common.TenantContext;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.kafka.common.header.Header;
@@ -68,11 +71,18 @@ import org.springframework.transaction.support.TransactionTemplate;
  * transaction, one commit. This is a deliberate exception to the "one schema, one role"
  * invariant, and it is documented in the {@link AuditConsumerConfig} that builds it.
  *
- * <p><strong>The envelope is read reflectively.</strong> {@code EventEnvelope} lives in
- * {@code ekyc-common-contracts} and does not exist yet (hand-off H1). So the nine agreed
- * fields are read off whatever envelope arrived, by name, exactly as
- * {@link com.ekyc.worker.common.OutboxWriter} already does. When the real record lands, only
- * the reflective lookups stop being reflective.
+ * <p><strong>The envelope is the contracts type.</strong> {@code EventEnvelope} lives in
+ * {@code ekyc-common-contracts} and is used directly — never copied. The contract is the
+ * single definition of what an event looks like, and a second copy would drift silently:
+ * the JSON would still parse, the extra field would be ignored, and the audit trail would
+ * quietly stop matching the events. A field the contract does not have cannot be read, so
+ * the compile error is the drift alarm.
+ *
+ * <p><strong>Why the actor's id is text.</strong> The contract types it as a String
+ * ({@code Actor(ActorType type, String id)}), and the audit table's {@code actor_id}
+ * column is {@code text}. An actor can be a customer id, a staff id, a service name or the
+ * name of a rule — not all of those are UUIDs, and parsing one as a UUID would reject a
+ * legitimate event as a poison message.
  *
  * <p><strong>Why the correlation ID comes from the header first.</strong> The correlation ID
  * travels as a Kafka header AND inside the envelope body. The header is read first because
@@ -110,14 +120,6 @@ public class AuditEventListener {
      * the trace across the seam.
      */
     public static final String CORRELATION_ID_HEADER = "correlationId";
-
-    /**
-     * The envelope's nine fields, in the order task 2.1 lists them.
-     */
-    private static final String[] ENVELOPE_FIELDS = {
-        "eventId", "eventType", "version", "occurredAt",
-        "clientId", "environment", "correlationId", "actor", "payload"
-    };
 
     private final ConsumerDedupService dedupService;
 
@@ -161,30 +163,35 @@ public class AuditEventListener {
      * @param envelope the event envelope, as received
      * @param headers  the message's Kafka headers; the correlation ID is read from them
      */
-    public void onEvent(Object envelope, Headers headers) {
+    public void onEvent(EventEnvelope envelope, Headers headers) {
 
-        Map<String, Object> fields = readEnvelope(envelope);
+        if (envelope == null) {
+            throw new IllegalArgumentException(
+                    "the audit envelope must not be null. A null message carries no event id, "
+                            + "no tenant and no payload, so there is nothing to record.");
+        }
 
-        UUID eventId = asUuid(fields.get("eventId"), "eventId");
-        UUID clientId = asUuid(fields.get("clientId"), "clientId");
-        String eventType = asString(fields.get("eventType"), "eventType");
-        Instant occurredAt = asInstant(fields.get("occurredAt"), "occurredAt");
+        UUID eventId = asUuid(envelope.eventId(), "eventId");
+        UUID clientId = asUuid(envelope.clientId(), "clientId");
+        String eventType = asString(envelope.eventType(), "eventType");
+        Instant occurredAt = envelope.occurredAt();
 
         // The header first, the body second. See the class javadoc.
         String effectiveCorrelationId = correlationIdFromHeaders(headers);
         if (effectiveCorrelationId == null || effectiveCorrelationId.isBlank()) {
-            effectiveCorrelationId = asString(fields.get("correlationId"), "correlationId");
+            effectiveCorrelationId = asString(envelope.correlationId(), "correlationId");
         }
 
-        Actor actor = readActor(fields.get("actor"));
-        Map<String, Object> payload = asPayload(fields.get("payload"));
+        Map<String, Object> payload = asPayload(envelope.payload());
 
         AuditEvent event = new AuditEvent(
                 eventId,
                 eventType,
                 clientId,
-                actor.type(),
-                actor.id(),
+                envelope.actor() == null || envelope.actor().type() == null
+                        ? null
+                        : envelope.actor().type().name(),
+                envelope.actor() == null ? null : envelope.actor().id(),
                 effectiveCorrelationId,
                 occurredAt,
                 payload);
@@ -230,87 +237,6 @@ public class AuditEventListener {
         });
     }
 
-    /**
-     * Reads the nine agreed envelope fields off the envelope.
-     *
-     * <p>Reflective, because {@code EventEnvelope} does not exist yet (hand-off H1).
-     */
-    private Map<String, Object> readEnvelope(Object envelope) {
-        if (envelope == null) {
-            throw new IllegalArgumentException(
-                    "the audit envelope must not be null. A null message carries no event id, "
-                            + "no tenant and no payload, so there is nothing to record.");
-        }
-
-        Map<String, Object> fields = new LinkedHashMap<>();
-        for (String field : ENVELOPE_FIELDS) {
-            fields.put(field, readField(envelope, field));
-        }
-        return fields;
-    }
-
-    private Object readField(Object envelope, String field) {
-        // A record exposes its component as an accessor with the same name.
-        try {
-            var getter = envelope.getClass().getMethod(field);
-            return getter.invoke(envelope);
-        } catch (ReflectiveOperationException ignored) {
-            // Fall through to the map shape below.
-        }
-
-        // A plain Map carries the same names.
-        if (envelope instanceof Map<?, ?> map) {
-            return map.get(field);
-        }
-
-        throw new IllegalArgumentException(
-                "the audit envelope does not expose '" + field + "'. The listener needs the nine "
-                        + "fields agreed in MASTER.md task 2.1; a different envelope shape will "
-                        + "fail here rather than write a malformed audit row.");
-    }
-
-    /**
-     * Reads the envelope's {@code actor} field.
-     *
-     * <p>The actor is an object with a {@code type} and an {@code id} (decision D18). Both
-     * are read reflectively for the same reason the envelope's fields are: the actor type
-     * does not exist as a compiled type here.
-     *
-     * <p>An absent actor is not an error — the audit table's {@code actor_type} column is
-     * {@code NOT NULL}, but an event genuinely performed by nobody (a scheduled job) has a
-     * legitimate answer: {@code SYSTEM}.
-     */
-    private Actor readActor(Object rawActor) {
-        if (rawActor == null) {
-            return new Actor(null, null);
-        }
-
-        if (rawActor instanceof Map<?, ?> map) {
-            Object type = map.get("type");
-            Object id = map.get("id");
-            return new Actor(type == null ? null : type.toString(), asOptionalUuid(id, "actor.id"));
-        }
-
-        Object type = readOptionalField(rawActor, "type");
-        Object id = readOptionalField(rawActor, "id");
-        return new Actor(type == null ? null : type.toString(), asOptionalUuid(id, "actor.id"));
-    }
-
-    private Object readOptionalField(Object holder, String field) {
-        try {
-            var getter = holder.getClass().getMethod(field);
-            return getter.invoke(holder);
-        } catch (ReflectiveOperationException ignored) {
-            return null;
-        }
-    }
-
-    /**
-     * The actor's type and id.
-     */
-    private record Actor(String type, UUID id) {
-    }
-
     private String asString(Object value, String field) {
         if (value == null) {
             throw new IllegalArgumentException(
@@ -334,54 +260,63 @@ public class AuditEventListener {
         }
     }
 
-    private UUID asOptionalUuid(Object value, String field) {
-        if (value == null) {
-            return null;
-        }
-        String raw = value.toString();
-        if (raw.isBlank()) {
-            return null;
-        }
-        try {
-            return UUID.fromString(raw);
-        } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException(
-                    "the audit envelope's '" + field + "' must be a UUID, but was '" + raw + "'", e);
-        }
-    }
-
-    private Instant asInstant(Object value, String field) {
-        if (value instanceof Instant instant) {
-            return instant;
-        }
-        String raw = asString(value, field);
-        try {
-            return Instant.parse(raw);
-        } catch (DateTimeParseException e) {
-            throw new IllegalArgumentException(
-                    "the audit envelope's '" + field + "' must be an ISO-8601 instant, but was '"
-                            + raw + "'", e);
-        }
-    }
-
     /**
      * Reads the envelope's payload.
      *
      * <p>The payload is stored as JSONB, so anything that can be serialised is acceptable.
      * A null payload becomes an empty object rather than an error: the column is
      * {@code NOT NULL}, and an event that carries no detail is still an event that happened.
+     *
+     * <p>The contract types the payload as a Jackson {@code JsonNode}, because that is the
+     * one shape that survives a round trip through JSON without the contracts library
+     * having to know what any particular module's payload looks like. It is converted here
+     * into a plain map, because the audit writer canonicalises the payload with sorted keys
+     * to compute the payload hash — and a {@code JsonNode}'s field order is the order it
+     * happened to arrive in, which would make the hash depend on the wire order.
      */
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> asPayload(Object value) {
-        if (value == null) {
+    private Map<String, Object> asPayload(JsonNode value) {
+        if (value == null || value.isNull()) {
             return new LinkedHashMap<>();
         }
-        if (value instanceof Map<?, ?> map) {
-            return new LinkedHashMap<>((Map<String, Object>) map);
+        if (value.isObject()) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            value.fields().forEachRemaining(entry -> payload.put(entry.getKey(), toPlainValue(entry.getValue())));
+            return payload;
         }
         throw new IllegalArgumentException(
                 "the audit envelope's 'payload' must be an object, but was "
-                        + value.getClass().getSimpleName());
+                        + value.getNodeType().name().toLowerCase());
+    }
+
+    /**
+     * Converts one JSON node into a plain Java value.
+     *
+     * <p>A nested object becomes a map and an array becomes a list, recursively, so the
+     * whole payload is plain data and the canonicaliser can sort it.
+     */
+    private Object toPlainValue(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (node.isObject()) {
+            Map<String, Object> nested = new LinkedHashMap<>();
+            node.fields().forEachRemaining(entry -> nested.put(entry.getKey(), toPlainValue(entry.getValue())));
+            return nested;
+        }
+        if (node.isArray()) {
+            List<Object> nested = new ArrayList<>();
+            node.forEach(element -> nested.add(toPlainValue(element)));
+            return nested;
+        }
+        if (node.isNumber()) {
+            // Keep the number as a decimal, so 1 and 1.0 do not silently become different
+            // payloads with different hashes.
+            return node.decimalValue();
+        }
+        if (node.isBoolean()) {
+            return node.booleanValue();
+        }
+        return node.asText();
     }
 
     /**

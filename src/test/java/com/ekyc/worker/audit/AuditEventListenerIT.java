@@ -3,11 +3,16 @@ package com.ekyc.worker.audit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.ekyc.contracts.envelope.Actor;
+import com.ekyc.contracts.envelope.ActorType;
+import com.ekyc.contracts.envelope.Environment;
+import com.ekyc.contracts.envelope.EventEnvelope;
 import com.ekyc.worker.common.ConsumerDedupService;
 import com.ekyc.worker.common.TenantContext;
 import com.ekyc.worker.config.AuditConsumerConfig;
 import com.ekyc.worker.config.DltErrorHandlerConfig;
 import com.ekyc.worker.config.SchemaDataSourceProperties;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -16,8 +21,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -303,7 +308,7 @@ class AuditEventListenerIT {
         String headerCorrelationId = "from-the-header";
         String bodyCorrelationId = "from-the-body";
 
-        Map<String, Object> envelope = envelope(eventId, clientId, bodyCorrelationId);
+        EventEnvelope envelope = envelope(eventId, clientId, bodyCorrelationId);
 
         deliver(envelope, headerCorrelationId);
 
@@ -322,18 +327,20 @@ class AuditEventListenerIT {
     void theActorAndClientComeFromTheEnvelope() {
         UUID eventId = UUID.randomUUID();
         UUID clientId = UUID.randomUUID();
-        UUID actorId = UUID.randomUUID();
 
-        Map<String, Object> envelope = new LinkedHashMap<>();
-        envelope.put("eventId", eventId.toString());
-        envelope.put("eventType", "CASE_SUBMITTED");
-        envelope.put("version", 1);
-        envelope.put("occurredAt", "2026-12-01T10:15:00Z");
-        envelope.put("clientId", clientId.toString());
-        envelope.put("environment", "SANDBOX");
-        envelope.put("correlationId", UUID.randomUUID().toString());
-        envelope.put("actor", Map.of("type", "SERVICE", "id", actorId.toString()));
-        envelope.put("payload", Map.of("caseId", "case-42"));
+        // The actor id is NOT a UUID, on purpose. The contract types it as a String and
+        // says so in its own example ("user-42"), and the audit table's actor_id column
+        // is `text`. A worker that parsed the actor id as a UUID would reject this
+        // perfectly legitimate event as a poison message and dead-letter it — a
+        // compliance record lost over a type assumption.
+        String actorId = "case-intake-service";
+
+        EventEnvelope envelope = envelope(
+                eventId,
+                clientId,
+                UUID.randomUUID().toString(),
+                new Actor(ActorType.SERVICE, actorId),
+                Map.of("caseId", "case-42"));
 
         deliver(envelope, UUID.randomUUID().toString());
 
@@ -347,8 +354,42 @@ class AuditEventListenerIT {
                 .as("the actor's type must come from the envelope")
                 .isEqualTo("SERVICE");
         assertThat(row.actorId())
-                .as("the actor's id must come from the envelope")
-                .isEqualTo(actorId.toString());
+                .as("the actor's id must come from the envelope, and must be stored as TEXT — "
+                        + "the contract types it as a String and the audit column is `text`, "
+                        + "because an actor can be a user, a service or the system and not all "
+                        + "of those ids are UUIDs")
+                .isEqualTo(actorId);
+    }
+
+    @Test
+    @DisplayName("an actor id that is NOT a UUID is stored, not dead-lettered")
+    void aNonUuidActorIdIsStored() {
+        UUID eventId = UUID.randomUUID();
+        UUID clientId = UUID.randomUUID();
+
+        // THE REGRESSION THIS TEST GUARDS.
+        //
+        // The actor id used to be typed as a UUID in the worker, and the listener parsed
+        // it as one. The contract types it as a String and its own example is "user-42".
+        // So every real event whose actor was a plain string identifier would have been
+        // rejected by the listener with an IllegalArgumentException — which the error
+        // handler classifies as NOT RETRYABLE, so it would go straight to the dead-letter
+        // topic. The audit row would never be written. And because it was a poison
+        // message, nothing would retry and nothing would report it beyond the DLT.
+        //
+        // The event would simply be MISSING from the compliance record.
+        String actorId = "user-42";
+
+        deliver(envelope(eventId, clientId, "corr-" + UUID.randomUUID(),
+                new Actor(ActorType.USER, actorId), Map.of("documentType", "FRONT")),
+                "corr-" + UUID.randomUUID());
+
+        awaitRow(eventId);
+
+        assertThat(readRow(eventId).actorId())
+                .as("a non-UUID actor id must be stored verbatim. If the listener parsed it as "
+                        + "a UUID, this event would have been dead-lettered and never recorded")
+                .isEqualTo(actorId);
     }
 
     @Test
@@ -660,12 +701,12 @@ class AuditEventListenerIT {
      * "the duplicate is skipped" test counts writes to OTHER tests' events and fails for no
      * reason.
      */
-    private void deliver(Map<String, Object> envelope, String headerCorrelationId) {
+    private void deliver(EventEnvelope envelope, String headerCorrelationId) {
         try {
             String topic = uniqueTopic();
             startContainer(topic, "audit-it-" + UUID.randomUUID(), null, null);
             publish(topic, envelope, headerCorrelationId);
-            awaitRow(UUID.fromString(envelope.get("eventId").toString()));
+            awaitRow(UUID.fromString(envelope.eventId()));
         } catch (Exception e) {
             throw new AssertionError(e);
         }
@@ -712,9 +753,10 @@ class AuditEventListenerIT {
         // would leave the bean untested.
         containerProperties.setAckMode(new DltErrorHandlerConfig().workerAckMode());
 
-        var consumerFactory = new DefaultKafkaConsumerFactory<String, Object>(consumerConfig(groupId));
+        var consumerFactory =
+                new DefaultKafkaConsumerFactory<String, EventEnvelope>(consumerConfig(groupId));
 
-        ConcurrentMessageListenerContainer<String, Object> container =
+        ConcurrentMessageListenerContainer<String, EventEnvelope> container =
                 new ConcurrentMessageListenerContainer<>(consumerFactory, containerProperties);
 
         var errorHandler = new DltErrorHandlerConfig().dltErrorHandler(
@@ -722,7 +764,7 @@ class AuditEventListenerIT {
                 new DltErrorHandlerConfig().dltRetryBackOff());
         container.setCommonErrorHandler(errorHandler);
 
-        container.setupMessageListener((MessageListener<String, Object>) record -> {
+        container.setupMessageListener((MessageListener<String, EventEnvelope>) record -> {
             if (handlerCalls != null) {
                 handlerCalls.incrementAndGet();
             }
@@ -739,9 +781,10 @@ class AuditEventListenerIT {
         ContainerProperties containerProperties = new ContainerProperties(topic);
         containerProperties.setAckMode(new DltErrorHandlerConfig().workerAckMode());
 
-        var consumerFactory = new DefaultKafkaConsumerFactory<String, Object>(consumerConfig(groupId));
+        var consumerFactory =
+                new DefaultKafkaConsumerFactory<String, EventEnvelope>(consumerConfig(groupId));
 
-        ConcurrentMessageListenerContainer<String, Object> container =
+        ConcurrentMessageListenerContainer<String, EventEnvelope> container =
                 new ConcurrentMessageListenerContainer<>(consumerFactory, containerProperties);
 
         var errorHandler = new DltErrorHandlerConfig().dltErrorHandler(
@@ -749,7 +792,7 @@ class AuditEventListenerIT {
                 new DltErrorHandlerConfig().dltRetryBackOff());
         container.setCommonErrorHandler(errorHandler);
 
-        container.setupMessageListener((MessageListener<String, Object>) record -> {
+        container.setupMessageListener((MessageListener<String, EventEnvelope>) record -> {
             handlerCalls.incrementAndGet();
             throw new IllegalStateException("the audit write failed");
         });
@@ -757,14 +800,24 @@ class AuditEventListenerIT {
         container.start();
     }
 
+    /**
+     * The consumer configuration.
+     *
+     * <p><strong>The deserialization properties are the PRODUCTION ones for the audit
+     * consumer</strong> — the typed variant, so the consumer deserializes straight into
+     * {@link EventEnvelope}. Using the untyped variant here would make the test prove
+     * something the product does not do: the product's audit consumer receives a typed
+     * envelope, and a payload whose shape does not match the contract must fail in the
+     * deserializer, where the error handler can classify it as a poison message.
+     */
     private Map<String, Object> consumerConfig(String groupId) {
         Map<String, Object> props = new java.util.HashMap<>();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
         props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
-        // The PRODUCTION deserialization properties.
-        props.putAll(new DltErrorHandlerConfig().workerConsumerDeserializerProperties());
+        // The PRODUCTION deserialization properties, for the typed audit consumer.
+        props.putAll(new DltErrorHandlerConfig().typedConsumerDeserializerProperties(EventEnvelope.class));
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         return props;
     }
@@ -773,7 +826,7 @@ class AuditEventListenerIT {
      * Publishes an envelope, as the platform's outbox publisher does: a JSON OBJECT, with
      * the correlation ID as a header.
      */
-    private void publish(String topic, Map<String, Object> envelope, String correlationId) throws Exception {
+    private void publish(String topic, EventEnvelope envelope, String correlationId) throws Exception {
         Map<String, Object> props = new java.util.HashMap<>();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
         props.put(ProducerConfig.ACKS_CONFIG, "all");
@@ -791,24 +844,45 @@ class AuditEventListenerIT {
     }
 
     /**
-     * A stand-in for the {@code EventEnvelope} from {@code ekyc-common-contracts}.
+     * The real {@link EventEnvelope} from {@code ekyc-common-contracts}.
      *
-     * <p>Hand-off H1: never hand-write a second copy of the envelope type. A map carrying
-     * the nine agreed field names is a stand-in, not a copy, and it disappears when the real
-     * record lands.
+     * <p><strong>Why this is the contract's type and not a map.</strong> Hand-off H1 is
+     * closed: the contracts jar is published, so the test builds the very type the API
+     * produces. A map carrying the nine agreed field names would be a SECOND copy of the
+     * contract in the test suite — the thing H1 exists to prevent. It would pass while the
+     * real envelope had a tenth field the worker silently ignored, which is exactly the
+     * drift the contract is supposed to prevent.
+     *
+     * <p>Note the actor's id: {@code "user-42"}, NOT a UUID. The contract types it as a
+     * {@code String} and its own example is a plain string, because an actor can be a
+     * customer id, a staff id, a service name or the name of a rule. The audit table's
+     * {@code actor_id} column is {@code text} for the same reason. A worker that parsed the
+     * actor id as a UUID would reject a perfectly legitimate event as a poison message and
+     * dead-letter it — losing a compliance record over a type assumption.
      */
-    private Map<String, Object> envelope(UUID eventId, UUID clientId, String correlationId) {
-        Map<String, Object> envelope = new LinkedHashMap<>();
-        envelope.put("eventId", eventId.toString());
-        envelope.put("eventType", "DOCUMENT_UPLOADED");
-        envelope.put("version", 1);
-        envelope.put("occurredAt", "2026-12-01T10:15:00Z");
-        envelope.put("clientId", clientId.toString());
-        envelope.put("environment", "SANDBOX");
-        envelope.put("correlationId", correlationId);
-        envelope.put("actor", Map.of("type", "USER", "id", UUID.randomUUID().toString()));
-        envelope.put("payload", Map.of("documentType", "FRONT"));
-        return envelope;
+    private EventEnvelope envelope(UUID eventId, UUID clientId, String correlationId) {
+        return envelope(eventId, clientId, correlationId, new Actor(ActorType.USER, "user-42"),
+                Map.of("documentType", "FRONT"));
+    }
+
+    /**
+     * The real envelope, with the actor and the payload supplied by the caller.
+     */
+    private EventEnvelope envelope(UUID eventId, UUID clientId, String correlationId,
+            Actor actor, Map<String, Object> payload) {
+        try {
+            return EventEnvelope.of(
+                    eventId.toString(),
+                    "DOCUMENT_UPLOADED",
+                    Instant.parse("2026-12-01T10:15:00Z"),
+                    clientId.toString(),
+                    Environment.SANDBOX,
+                    correlationId,
+                    actor,
+                    MAPPER.readTree(MAPPER.writeValueAsString(payload)));
+        } catch (JsonProcessingException e) {
+            throw new AssertionError("the test payload could not be turned into a JSON tree", e);
+        }
     }
 
     /**
