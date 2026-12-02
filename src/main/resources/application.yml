@@ -156,6 +156,25 @@ ekyc:
     audit-retention-username: ${EKYC_DB_USER_AUDIT_RETENTION:ekyc_audit_retention}
     audit-retention-password: ${EKYC_DB_PASSWORD_AUDIT_RETENTION:ekyc_local_dev}
 
+    # The DOCUMENT SERVICE role (worker task 8.7).
+    #
+    # The document schema's own role — the `document:` entry above — can read a
+    # document and upload one. It cannot change one. But a document's status
+    # changes: the server-side quality gate rejects a bad capture (task 8.13),
+    # a review quarantines one. Each of those is an UPDATE, and each is a
+    # DIFFERENT power from "read it" and "upload it".
+    #
+    # So the update power lives in this role, with its own pool. A role that
+    # could both upload a document and then mark its own upload rejected could
+    # hide a document it should not have accepted — and a document nobody can
+    # find is a document a bank cannot verify and a customer cannot dispute.
+    #
+    # Neither role gets DELETE. Removing a document's ciphertext is a compliance
+    # action, and it belongs to a named retention role when that requirement
+    # lands.
+    document-service-username: ${EKYC_DB_USER_DOCUMENT_SERVICE:ekyc_document_service}
+    document-service-password: ${EKYC_DB_PASSWORD_DOCUMENT_SERVICE:ekyc_local_dev}
+
   # ---------------------------------------------------------------------------
   # The audit retention job's schedule.
   #
@@ -170,6 +189,61 @@ ekyc:
   # ---------------------------------------------------------------------------
   audit:
     retention-interval-ms: ${EKYC_AUDIT_RETENTION_INTERVAL_MS:3600000}
+
+  # ---------------------------------------------------------------------------
+  # The document module (tasks 8.7 and 8.8).
+  #
+  # BOTH SWAPS HERE ARE CONFIGURATION CHANGES. That is the requirement: "the swap
+  # between local and KMS must be a CONFIGURATION change — a profile property, not a
+  # code change and not a rebuild."
+  #
+  # The reason is that a compile-time choice means the code path that runs in
+  # production is not the code path the tests exercise — and that difference is
+  # exactly the kind that only shows up under load, with real credentials, at 3am.
+  # With a property, the same class runs in both and only the collaborator changes.
+  #
+  # An UNRECOGNISED value is a startup failure, not a silent fallback. A misspelled
+  # property that quietly fell back to the local provider would encrypt production
+  # documents with a development key — which is the single most damaging mistake
+  # this product can make.
+  # ---------------------------------------------------------------------------
+  document:
+    # `local` or `aws-kms`. The prod profile must use `aws-kms`: the local provider
+    # declares itself not production ready, and the prod profile refuses to start
+    # with a provider that says so.
+    key-management: ${EKYC_DOCUMENT_KEY_MANAGEMENT:local}
+
+    # `postgres` or `s3`. The BYTEA → object storage move (risk R13, Stage 11) is
+    # this property and nothing else.
+    storage: ${EKYC_DOCUMENT_STORAGE:postgres}
+
+    # The master key version recorded on document rows. A rotation increments it.
+    key-version: ${EKYC_DOCUMENT_KEY_VERSION:1}
+
+    # ONLY used by the `local` provider, and ONLY outside production.
+    #
+    # The local provider derives its master key from this with SHA-256, which is not
+    # a key derivation function — it is fast, unsalted and has no work factor. It is
+    # here so the local profile and the tests have a deterministic key without a
+    # 32-byte literal in the configuration. It has a default so the local profile
+    # works out of the box, and the default is a development convenience and
+    # nothing else.
+    local-master-key-passphrase: ${EKYC_DOCUMENT_LOCAL_MASTER_KEY:ekyc-local-development-master-key}
+
+    aws:
+      region: ${EKYC_AWS_REGION:eu-west-1}
+      key-id: ${EKYC_AWS_KMS_KEY_ID}
+      access-key-id: ${EKYC_AWS_ACCESS_KEY_ID}
+      secret-access-key: ${EKYC_AWS_SECRET_ACCESS_KEY}
+      session-token: ${EKYC_AWS_SESSION_TOKEN:}
+
+    s3:
+      endpoint: ${EKYC_S3_ENDPOINT}
+      region: ${EKYC_AWS_REGION:eu-west-1}
+      bucket: ${EKYC_S3_BUCKET}
+      access-key-id: ${EKYC_AWS_ACCESS_KEY_ID}
+      secret-access-key: ${EKYC_AWS_SECRET_ACCESS_KEY}
+      session-token: ${EKYC_AWS_SESSION_TOKEN:}
 
   # ---------------------------------------------------------------------------
   # The outbox publisher's poll interval.

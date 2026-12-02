@@ -185,4 +185,55 @@ public class SchemaDataSourceConfig {
     public JdbcTemplate outboxPublisherJdbcTemplate(DataSource outboxPublisherDataSource) {
         return new JdbcTemplate(outboxPublisherDataSource);
     }
+
+    /**
+     * The document SERVICE's DataSource — the role that may UPDATE a document's status.
+     *
+     * <p><strong>Separate from the document schema's own DataSource on purpose.</strong>
+     * The {@code document} DataSource authenticates as {@code ekyc_document_app}, which has
+     * {@code SELECT} and {@code INSERT} on {@code document.documents} and nothing else — it
+     * can read a document and upload one, and it cannot change one.
+     *
+     * <p>The service role can update. That power belongs to the code that decides a
+     * document's fate — the quality gate rejecting a bad capture (task 8.13), a review
+     * quarantining one — and not to the code that reads documents. A role that could both
+     * upload a document and then mark its own upload rejected could hide a document it
+     * should not have accepted, and a document nobody can find is a document a bank cannot
+     * verify and a customer cannot dispute.
+     *
+     * <p>Neither role may DELETE. Removing a document's ciphertext is a compliance action
+     * governed by the retention floor, and it belongs to a named retention role when that
+     * requirement lands.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql}, and its
+     * table-level grant is in the worker's {@code document/V1__create_documents.sql}.
+     */
+    @Bean
+    public DataSource documentServiceDataSource(SchemaDataSourceProperties properties) {
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setPoolName("ekyc-worker-document-service-pool");
+        dataSource.setJdbcUrl(properties.getUrl());
+        dataSource.setUsername(properties.getDocumentServiceUsername());
+        dataSource.setPassword(properties.getDocumentServicePassword());
+        dataSource.setMaximumPoolSize(properties.getMaximumPoolSize());
+        dataSource.setMinimumIdle(properties.getMinimumIdle());
+        dataSource.setConnectionTimeout(properties.getConnectionTimeoutMs());
+        // The service works on document.documents, so its search path is the document schema.
+        dataSource.setSchema("document");
+        return dataSource;
+    }
+
+    /**
+     * The document service's {@link JdbcTemplate}, over the service's DataSource.
+     *
+     * <p>Named distinctly from the per-schema {@code documentJdbcTemplate} so that no
+     * component can pick up the UPDATE rights by accident — a component that wants to
+     * upload a document asks for {@code documentJdbcTemplate}, and one that wants to
+     * change a document's status asks for {@code documentServiceJdbcTemplate}. The name
+     * says which power it is asking for.
+     */
+    @Bean
+    public JdbcTemplate documentServiceJdbcTemplate(DataSource documentServiceDataSource) {
+        return new JdbcTemplate(documentServiceDataSource);
+    }
 }
