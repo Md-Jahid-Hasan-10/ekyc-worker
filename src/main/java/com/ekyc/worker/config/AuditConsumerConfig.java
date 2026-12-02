@@ -242,7 +242,21 @@ public class AuditConsumerConfig {
             KafkaProperties kafkaProperties,
             DltErrorHandlerConfig dltErrorHandlerConfig) {
 
-        Map<String, Object> props = new HashMap<>(kafkaProperties.getConsumer().buildProperties(null));
+        // `buildConsumerProperties()` — NOT `getConsumer().buildProperties(null)`.
+        //
+        // The two look equivalent and are not. `getConsumer().buildProperties(null)`
+        // builds ONLY the consumer-specific keys, reading the bootstrap servers from
+        // the CONSUMER sub-object — which is empty, because `spring.kafka.bootstrap-servers`
+        // populates the TOP-LEVEL `KafkaProperties.bootstrapServers`. Only
+        // `buildConsumerProperties()` runs `buildCommonProperties()` first and therefore
+        // actually puts `bootstrap.servers` in the map.
+        //
+        // With the short form the consumer was constructed with `bootstrap.servers = []`
+        // and died on startup with "No resolvable bootstrap urls given in bootstrap.servers".
+        // This was a REAL defect, not a test artefact: the worker had never connected to
+        // a broker. It was found by booting the whole context in a test — every other
+        // worker test wires its own factories by hand, so nothing else could see it.
+        Map<String, Object> props = new HashMap<>(kafkaProperties.buildConsumerProperties());
 
         props.put(ConsumerConfig.GROUP_ID_CONFIG, CONSUMER_GROUP_ID);
         // The audit trail must be complete, so a consumer that starts fresh reads from the

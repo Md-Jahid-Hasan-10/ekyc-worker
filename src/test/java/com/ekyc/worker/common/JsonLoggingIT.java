@@ -22,6 +22,8 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
+import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
 
 /**
@@ -60,6 +62,25 @@ class JsonLoggingIT {
                     MountableFile.forClasspathResource("db/test-schema-init.sql"),
                     "/docker-entrypoint-initdb.d/10-test-schemas.sql");
 
+    /**
+     * A real broker, because this test boots the WHOLE worker context.
+     *
+     * <p>The worker's Kafka listener containers are created by the context, and a
+     * {@code ConcurrentKafkaListenerContainerFactory} builds its consumers eagerly — it
+     * will not start with an unresolvable {@code bootstrap.servers}. The other worker
+     * integration tests do not need one because they wire the beans they care about by
+     * hand rather than booting the application; this one boots the application, so the
+     * broker has to exist.
+     *
+     * <p>The alternative — pointing at a broker that is not there — fails with
+     * "No resolvable bootstrap urls given in bootstrap.servers", which names the
+     * symptom rather than the cause, and took a bisect to find.
+     */
+    @Container
+    static final KafkaContainer KAFKA = new KafkaContainer(
+            DockerImageName.parse("apache/kafka:3.9.0"))
+            .withEnv("KAFKA_LISTENERS", "PLAINTEXT://:9092,BROKER://:9093,CONTROLLER://:9094");
+
     @DynamicPropertySource
     static void datasourceProperties(DynamicPropertyRegistry registry) {
         registry.add("ekyc.datasources.url", POSTGRES::getJdbcUrl);
@@ -69,6 +90,7 @@ class JsonLoggingIT {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
+        registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
 
         // The idle keeper blocks the ApplicationReadyEvent thread on a latch that is only
         // released at shutdown. That is what keeps the DEPLOYED worker alive, and it is

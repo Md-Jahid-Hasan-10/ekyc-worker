@@ -164,7 +164,10 @@ public class DltErrorHandlerConfig {
      */
     @Bean
     public ProducerFactory<String, Object> dltProducerFactory(KafkaProperties kafkaProperties) {
-        Map<String, Object> config = new HashMap<>(kafkaProperties.getProducer().buildProperties(null));
+        // `buildProducerProperties()` — NOT `getProducer().buildProperties(null)`, which
+        // leaves `bootstrap.servers` out of the map. See the note in
+        // EventPublisherConfig.eventProducerFactory.
+        Map<String, Object> config = new HashMap<>(kafkaProperties.buildProducerProperties());
 
         // The same durability settings as the ordinary producer — see above.
         config.put(ProducerConfig.ACKS_CONFIG, "all");

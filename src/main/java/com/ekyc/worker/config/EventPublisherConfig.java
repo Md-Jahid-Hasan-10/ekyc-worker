@@ -80,7 +80,15 @@ public class EventPublisherConfig {
             KafkaProperties kafkaProperties,
             JsonSerializer<Object> eventEnvelopeJsonSerializer) {
 
-        Map<String, Object> config = new HashMap<>(kafkaProperties.getProducer().buildProperties(null));
+        // `buildProducerProperties()` — NOT `getProducer().buildProperties(null)`.
+        //
+        // The short form builds only the producer-specific keys and leaves
+        // `bootstrap.servers` out of the map entirely, because `spring.kafka.bootstrap-servers`
+        // populates the TOP-LEVEL `KafkaProperties.bootstrapServers` and only
+        // `buildProducerProperties()` copies it in. The producer would then be
+        // constructed with an empty bootstrap list. See the same note in
+        // AuditConsumerConfig.auditConsumerFactory.
+        Map<String, Object> config = new HashMap<>(kafkaProperties.buildProducerProperties());
 
         // Durability: every in-sync replica must acknowledge before the producer is told OK.
         config.put(ProducerConfig.ACKS_CONFIG, "all");

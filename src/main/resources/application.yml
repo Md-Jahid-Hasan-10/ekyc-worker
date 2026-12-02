@@ -32,6 +32,35 @@ spring:
           lob:
             non_contextual_creation: true
 
+  data:
+    redis:
+      host: ${EKYC_REDIS_HOST:localhost}
+      port: ${EKYC_REDIS_PORT:6379}
+    jpa:
+      repositories:
+        # -------------------------------------------------------------------------
+        # Spring Data JPA repository scanning: OFF, on purpose.
+        #
+        # The worker has ZERO @Entity classes and ZERO repository interfaces. It is
+        # pure JDBC via JdbcTemplate — deliberately, because the platform's rule is
+        # one ROLE per schema, and a JPA repository would need a single
+        # EntityManagerFactory bound to a single DataSource, which is exactly the
+        # coupling the role boundary forbids.
+        #
+        # The failure this prevents was real, and it was found by running the suite
+        # rather than by reading it: Spring Data JPA's repository registrar builds a
+        # `jpaSharedEM_entityManagerFactory` bean that references a bean named
+        # `entityManagerFactory`. With more than one DataSource bean and no
+        # @Primary, Hibernate's autoconfiguration cannot create that entity
+        # manager factory — and the registrar does not care whether any repository
+        # exists. It registers the shared-EM bean even when it has found ZERO
+        # repositories, and the context then fails to start with
+        # "Cannot resolve reference to bean 'entityManagerFactory'".
+        #
+        # Turning the repositories off stops the registrar from running at all.
+        # -------------------------------------------------------------------------
+        enabled: false
+
   kafka:
     bootstrap-servers: ${EKYC_KAFKA_BOOTSTRAP:localhost:9092}
     consumer:
@@ -49,11 +78,6 @@ spring:
       # format, which couples it to the classpath and breaks a consumer built
       # against a different contracts jar.
       spring.json.add.type.headers: false
-
-  data:
-    redis:
-      host: ${EKYC_REDIS_HOST:localhost}
-      port: ${EKYC_REDIS_PORT:6379}
 
 # ---------------------------------------------------------------------------
 # The per-schema datasources.
