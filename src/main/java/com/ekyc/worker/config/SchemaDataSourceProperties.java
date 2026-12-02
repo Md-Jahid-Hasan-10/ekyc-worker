@@ -175,6 +175,40 @@ public class SchemaDataSourceProperties {
      */
     private String auditRetentionPassword = "ekyc_local_dev";
 
+    /**
+     * The username of the DOCUMENT SERVICE's role.
+     *
+     * <p><strong>Why this role exists separately from the document schema's own
+     * role.</strong> The {@code ekyc_document_app} role can read a document and upload
+     * one. It cannot change one. But a document's lifecycle is not just "present" — a row
+     * can be stored and then rejected by the server-side quality gate (task 8.13),
+     * quarantined by a review, or marked for deletion. Each of those is an UPDATE, and
+     * each is a DIFFERENT power from "read it" and "upload it".
+     *
+     * <p>So the update power lives in its own role, with its own pool. The component that
+     * stamps a status asks for this role's DataSource; the component that serves a
+     * download asks for the reader's. A role that could both upload a document and then
+     * mark its own upload rejected could hide a document it should not have accepted — and
+     * a document nobody can find is a document a bank cannot verify and a customer cannot
+     * dispute.
+     *
+     * <p>Neither role gets DELETE. Removing a document's ciphertext is a compliance action
+     * governed by the retention floor, and it belongs to a named retention role with its
+     * own auditable grant when that requirement lands.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql}, and
+     * its table-level grant is in the worker's
+     * {@code document/V1__create_documents.sql}.
+     */
+    private String documentServiceUsername = "ekyc_document_service";
+
+    /**
+     * The password of the document service's role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String documentServicePassword = "ekyc_local_dev";
+
     public String getUrl() {
         return url;
     }
@@ -285,6 +319,22 @@ public class SchemaDataSourceProperties {
 
     public void setAuditRetentionPassword(String auditRetentionPassword) {
         this.auditRetentionPassword = auditRetentionPassword;
+    }
+
+    public String getDocumentServiceUsername() {
+        return documentServiceUsername;
+    }
+
+    public void setDocumentServiceUsername(String documentServiceUsername) {
+        this.documentServiceUsername = documentServiceUsername;
+    }
+
+    public String getDocumentServicePassword() {
+        return documentServicePassword;
+    }
+
+    public void setDocumentServicePassword(String documentServicePassword) {
+        this.documentServicePassword = documentServicePassword;
     }
 
     /**

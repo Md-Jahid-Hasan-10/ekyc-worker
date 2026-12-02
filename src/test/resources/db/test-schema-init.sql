@@ -51,6 +51,29 @@ CREATE ROLE ekyc_document_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREA
 CREATE SCHEMA document AUTHORIZATION ekyc_document_app;
 GRANT USAGE ON SCHEMA document TO ekyc_document_app;
 
+-- The document module's WRITER role (worker task 8.7).
+--
+-- The document role above can read a document and upload one. It cannot CHANGE
+-- one. A document's status changes — the quality gate rejects a bad capture
+-- (task 8.13), a review quarantines one — and that is a different power from
+-- "read it" and "upload it".
+--
+-- So the update power lives here, in its own role. A role that could both
+-- upload a document and then mark its own upload rejected could hide a
+-- document it should not have accepted, and a document nobody can find is a
+-- document a bank cannot verify and a customer cannot dispute.
+--
+-- NO DELETE. Removing a document's ciphertext is a compliance action, and it
+-- belongs to a named retention role when that requirement lands — not to a
+-- general service capability.
+--
+-- The table-level grant is in the worker's document/V1__create_documents.sql,
+-- because a GRANT on a table that does not exist yet fails, and this script
+-- runs BEFORE Flyway creates the table.
+CREATE ROLE ekyc_document_service LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA document TO ekyc_document_service;
+
 CREATE ROLE ekyc_ocr_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA ocr AUTHORIZATION ekyc_ocr_app;

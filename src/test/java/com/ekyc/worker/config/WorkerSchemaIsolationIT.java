@@ -82,12 +82,16 @@ class WorkerSchemaIsolationIT {
     }
 
     /**
-     * The document schema's probe table — the TEST fixture, not the production table.
+     * The document schema's table.
      *
-     * <p>See {@code src/test/resources/db/migration/document/V1__create_document_probe.sql}
-     * for why it is a fixture and not task 8.7's {@code document.documents}.
+     * <p>This used to be a TEST fixture — {@code document_probe} — because task 8.7's
+     * real table did not exist yet, and two migrations cannot both create a table in
+     * the same schema with the same version number. Now that 8.7 has landed, the real
+     * table serves the same purpose: it is a table in the document schema that is not
+     * the audit table, so its presence in one schema and absence from the other proves
+     * the per-schema Flyway instances keep the schemas apart.
      */
-    private static final String DOCUMENT_PROBE_TABLE = "document_probe";
+    private static final String DOCUMENT_TABLE = "documents";
 
     private static DataSource ownerDataSource() {
         var dataSource = new org.springframework.jdbc.datasource.DriverManagerDataSource();
@@ -135,23 +139,23 @@ class WorkerSchemaIsolationIT {
         try (Connection connection = ownerConnection();
                 Statement statement = connection.createStatement()) {
 
-            // First: the probe table DOES exist in the document schema. If it did not, the
-            // negative assertion below would pass for the wrong reason.
+            // First: the document table DOES exist in the document schema. If it did not,
+            // the negative assertion below would pass for the wrong reason.
             ResultSet inDocument = statement.executeQuery(
                     "SELECT table_name FROM information_schema.tables "
                             + "WHERE table_schema = 'document' AND table_name = '"
-                            + DOCUMENT_PROBE_TABLE + "'");
+                            + DOCUMENT_TABLE + "'");
             assertThat(inDocument.next())
-                    .as("the document probe table must exist in the document schema — otherwise "
+                    .as("the document table must exist in the document schema — otherwise "
                             + "the leakage assertion below would pass vacuously")
                     .isTrue();
 
             ResultSet inAudit = statement.executeQuery(
                     "SELECT table_name FROM information_schema.tables "
                             + "WHERE table_schema = 'audit' AND table_name = '"
-                            + DOCUMENT_PROBE_TABLE + "'");
+                            + DOCUMENT_TABLE + "'");
             assertThat(inAudit.next())
-                    .as("the document probe table must NOT appear in the audit schema — "
+                    .as("the document table must NOT appear in the audit schema — "
                             + "one Flyway instance per schema is what keeps them apart")
                     .isFalse();
         }
