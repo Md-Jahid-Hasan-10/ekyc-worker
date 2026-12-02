@@ -90,6 +90,31 @@ ekyc:
       branch: ${EKYC_DB_USER_BRANCH:ekyc_branch_app}
       shared: ${EKYC_DB_USER_SHARED:ekyc_shared_app}
 
+    # The outbox PUBLISHER's role — separate from the writer's role on purpose.
+    #
+    # The writer (the `shared` role above) has INSERT and SELECT on shared.outbox and
+    # nothing else. The publisher has SELECT and UPDATE, because it stamps published_at,
+    # sets locked_until, counts attempts and records last_error.
+    #
+    # Neither role gets DELETE. A role that could delete an outbox row could erase the
+    # record of an event that was pending, and a deleted outbox row is a deleted event
+    # with no trace that it was ever queued.
+    publisher-username: ${EKYC_DB_USER_SHARED_PUBLISHER:ekyc_shared_publisher}
+    publisher-password: ${EKYC_DB_PASSWORD_SHARED_PUBLISHER:ekyc_local_dev}
+
+  # ---------------------------------------------------------------------------
+  # The outbox publisher's poll interval.
+  #
+  # How often the worker claims a batch of unpublished outbox rows and publishes them.
+  # 500ms is short enough that an event reaches its consumer promptly, and long enough
+  # that an idle worker does not hammer the database.
+  #
+  # This is a floor, not a fixed rate: the job waits this long AFTER the previous run
+  # finishes, so a slow batch pushes the next one back rather than overlapping it.
+  # ---------------------------------------------------------------------------
+  outbox:
+    poll-interval-ms: ${EKYC_OUTBOX_POLL_INTERVAL_MS:500}
+
 # The worker exposes NO HTTP port.
 #
 # The worker has no servlet web stack at all, so there is no child management context and

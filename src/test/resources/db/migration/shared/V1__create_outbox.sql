@@ -46,7 +46,15 @@ CREATE TABLE shared.outbox (
 CREATE INDEX idx_outbox_unpublished ON shared.outbox (created_at)
     WHERE published_at IS NULL;
 
--- The worker's role gets INSERT and SELECT only. NEVER UPDATE, NEVER DELETE, and no DDL
--- rights: the worker does not own this schema. The publisher's own role does the updates.
+-- The worker's WRITER role gets INSERT and SELECT only. NEVER UPDATE, NEVER DELETE, and no
+-- DDL rights: the writer does not own this schema.
 GRANT USAGE ON SCHEMA shared TO ekyc_shared_app;
 GRANT INSERT, SELECT ON shared.outbox TO ekyc_shared_app;
+
+-- The PUBLISHER's role gets SELECT and UPDATE. It stamps published_at, sets locked_until,
+-- counts attempts and records last_error. It does NOT get DELETE: a publisher that could
+-- delete an outbox row could erase the record of an event it had failed to publish, and a
+-- deleted outbox row is a deleted event with no trace that it was ever queued.
+--
+-- NO DDL rights for the publisher either. It does not own this schema.
+GRANT SELECT, UPDATE ON shared.outbox TO ekyc_shared_publisher;

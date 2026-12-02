@@ -85,6 +85,32 @@ public class SchemaDataSourceProperties {
      */
     private Map<String, String> usernames = new LinkedHashMap<>();
 
+    /**
+     * The username of the role that PUBLISHES the outbox.
+     *
+     * <p><strong>Why this is not {@code ekyc_shared_app}.</strong> The outbox has two writers
+     * with different powers. The application's role ({@code ekyc_shared_app}) INSERTS rows —
+     * that is the {@code OutboxWriter}, and it must not be able to modify or delete an
+     * existing row. The publisher's role needs to UPDATE a row to stamp {@code published_at},
+     * set {@code locked_until}, count {@code attempts} and record {@code last_error}.
+     *
+     * <p>Those are different powers, so they are different roles. If the publisher shared the
+     * application's role, that role could also delete outbox rows — and a deleted outbox row
+     * is a deleted event, with no trace that it was ever pending.
+     *
+     * <p>The role is created by Jahid in {@code ekyc-api}'s task 5.4 (hand-off H4): it must
+     * have {@code USAGE} on the {@code shared} schema and {@code SELECT, UPDATE} on
+     * {@code shared.outbox}. It must NOT have {@code DELETE} and must NOT own the schema.
+     */
+    private String publisherUsername = "ekyc_shared_publisher";
+
+    /**
+     * The password of the publisher role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String publisherPassword = "ekyc_local_dev";
+
     public String getUrl() {
         return url;
     }
@@ -147,6 +173,22 @@ public class SchemaDataSourceProperties {
 
     public void setUsernames(Map<String, String> usernames) {
         this.usernames = usernames == null ? new LinkedHashMap<>() : new LinkedHashMap<>(usernames);
+    }
+
+    public String getPublisherUsername() {
+        return publisherUsername;
+    }
+
+    public void setPublisherUsername(String publisherUsername) {
+        this.publisherUsername = publisherUsername;
+    }
+
+    public String getPublisherPassword() {
+        return publisherPassword;
+    }
+
+    public void setPublisherPassword(String publisherPassword) {
+        this.publisherPassword = publisherPassword;
     }
 
     /**

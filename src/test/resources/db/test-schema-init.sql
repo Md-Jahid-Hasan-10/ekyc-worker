@@ -99,3 +99,23 @@ CREATE ROLE ekyc_shared_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATE
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA shared AUTHORIZATION ekyc_shared_app;
 GRANT USAGE ON SCHEMA shared TO ekyc_shared_app;
+
+-- ---------------------------------------------------------------------------
+-- The outbox PUBLISHER's role.
+--
+-- The shared schema has two writers with DIFFERENT powers:
+--
+--   ekyc_shared_app       INSERT, SELECT  -- the OutboxWriter (task 5.2)
+--   ekyc_shared_publisher SELECT, UPDATE  -- the poller and publisher (task 5.3)
+--
+-- The publisher needs UPDATE because it stamps published_at, sets locked_until,
+-- counts attempts and records last_error. The writer must NOT have that power:
+-- a role that could UPDATE or DELETE outbox rows could rewrite or erase the
+-- record of an event that was pending — and a deleted outbox row is a deleted
+-- event with no trace that it was ever queued.
+--
+-- NO DELETE and NO DDL for either role. The publisher does not own the schema.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_shared_publisher LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA shared TO ekyc_shared_publisher;
