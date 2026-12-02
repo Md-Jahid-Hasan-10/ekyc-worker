@@ -3,7 +3,8 @@ package com.ekyc.worker.config;
 import com.ekyc.contracts.envelope.EventEnvelope;
 import com.ekyc.worker.audit.AuditEventListener;
 import com.ekyc.worker.audit.AuditEventWriter;
-import com.ekyc.worker.audit.AuditEventWriterImpl;
+import com.ekyc.worker.audit.AuditHashChain;
+import com.ekyc.worker.audit.AuditService;
 import com.ekyc.worker.common.ConsumerDedupService;
 import com.ekyc.worker.common.TenantContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -196,8 +197,22 @@ public class AuditConsumerConfig {
     @Bean
     public AuditEventWriter auditEventWriter(
             @Qualifier("auditConsumerJdbcTemplate") JdbcTemplate jdbc,
-            ObjectMapper objectMapper) {
-        return new AuditEventWriterImpl(jdbc, objectMapper);
+            AuditHashChain auditHashChain) {
+        return new AuditService(jdbc, auditHashChain);
+    }
+
+    /**
+     * The audit chain's hash computation.
+     *
+     * <p>A bean of its own because the hash computation is pure and shared: the writer
+     * computes a chain's hashes with it, and the verification path recomputes them with
+     * it. If those were two copies of the formula they could drift — and a verifier that
+     * computes a DIFFERENT hash than the writer wrote would report every chain as
+     * tampered. One instance, one formula.
+     */
+    @Bean
+    public AuditHashChain auditHashChain(ObjectMapper objectMapper) {
+        return new AuditHashChain(objectMapper);
     }
 
     /**
