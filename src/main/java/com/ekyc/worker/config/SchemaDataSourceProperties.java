@@ -147,6 +147,34 @@ public class SchemaDataSourceProperties {
      */
     private String auditConsumerPassword = "ekyc_local_dev";
 
+    /**
+     * The username of the audit retention role.
+     *
+     * <p><strong>A separate role from the audit consumer, and the reason is the whole
+     * point of the role split.</strong> The audit trail is append-only (decision D20): the
+     * role that WRITES audit rows deliberately cannot UPDATE or DELETE them, because a
+     * writer that could erase its own evidence would make the tamper-evident design
+     * decorative.
+     *
+     * <p>But the retention job (task 5.10) has to delete expired rows. So the delete
+     * power lives in its own role, which holds {@code SELECT, DELETE} on
+     * {@code audit.audit_events} and nothing else — no INSERT, no UPDATE, no DDL, and it
+     * owns neither schema. The role that writes cannot erase; the role that erases
+     * cannot forge.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql} (the
+     * worker's own role file), and its table-level grant is in the worker's
+     * {@code audit/V2__create_audit_retention.sql}.
+     */
+    private String auditRetentionUsername = "ekyc_audit_retention";
+
+    /**
+     * The password of the audit retention role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String auditRetentionPassword = "ekyc_local_dev";
+
     public String getUrl() {
         return url;
     }
@@ -241,6 +269,22 @@ public class SchemaDataSourceProperties {
 
     public void setAuditConsumerPassword(String auditConsumerPassword) {
         this.auditConsumerPassword = auditConsumerPassword;
+    }
+
+    public String getAuditRetentionUsername() {
+        return auditRetentionUsername;
+    }
+
+    public void setAuditRetentionUsername(String auditRetentionUsername) {
+        this.auditRetentionUsername = auditRetentionUsername;
+    }
+
+    public String getAuditRetentionPassword() {
+        return auditRetentionPassword;
+    }
+
+    public void setAuditRetentionPassword(String auditRetentionPassword) {
+        this.auditRetentionPassword = auditRetentionPassword;
     }
 
     /**
