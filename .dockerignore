@@ -1,0 +1,39 @@
+# --- Build output ---
+target/
+!.mvn/wrapper/maven-wrapper.jar
+
+# --- Version control ---
+.git/
+.gitignore
+.gitattributes
+
+# --- IDE ---
+.idea/
+*.iml
+*.ipr
+*.iws
+*.classpath
+*.project
+.settings/
+.vscode/
+
+# --- Local config and secrets ---
+# An .env in the build context would be baked into the image layer, and the image is
+# pushed to a registry. This is the most important line in this file.
+.env
+.env.*
+!.env.example
+.env.local
+
+# --- Logs and runtime output ---
+*.log
+logs/
+dlt-run.log
+
+# --- Tests are not part of the runtime image ---
+# The image build runs `package -DskipTests`. The test sources are excluded anyway so
+# they cannot be read out of the shipped layer.
+src/test/
+
+# --- Docs and scripts that the runtime does not need ---
+*.md
