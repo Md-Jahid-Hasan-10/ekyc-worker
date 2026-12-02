@@ -119,6 +119,34 @@ ekyc:
     audit-consumer-username: ${EKYC_DB_USER_AUDIT_CONSUMER:ekyc_audit_consumer}
     audit-consumer-password: ${EKYC_DB_PASSWORD_AUDIT_CONSUMER:ekyc_local_dev}
 
+    # The AUDIT RETENTION role.
+    #
+    # A third role, and the only one that may DELETE an audit row. The consumer above
+    # deliberately has no DELETE — the audit trail is append-only, and a role that
+    # writes audit rows must not be able to erase them.
+    #
+    # The retention job (task 5.10) has to delete expired rows, so the delete power
+    # lives here instead: SELECT and DELETE on audit.audit_events and NOTHING else —
+    # no INSERT, no UPDATE, no DDL. The role that writes cannot erase; the role that
+    # erases cannot forge.
+    audit-retention-username: ${EKYC_DB_USER_AUDIT_RETENTION:ekyc_audit_retention}
+    audit-retention-password: ${EKYC_DB_PASSWORD_AUDIT_RETENTION:ekyc_local_dev}
+
+  # ---------------------------------------------------------------------------
+  # The audit retention job's schedule.
+  #
+  # How often the worker purges audit events that are past their tenant's retention
+  # period. One hour: retention is measured in years, so an hourly pass costs almost
+  # nothing and means a tenant's expired events go within the day.
+  #
+  # A floor, not a fixed rate: the next pass starts an hour after the previous one
+  # FINISHES, so a slow pass pushes the next one back rather than overlapping it.
+  #
+  # Only ONE worker instance runs a pass at a time — the job takes a Redis lock.
+  # ---------------------------------------------------------------------------
+  audit:
+    retention-interval-ms: ${EKYC_AUDIT_RETENTION_INTERVAL_MS:3600000}
+
   # ---------------------------------------------------------------------------
   # The outbox publisher's poll interval.
   #

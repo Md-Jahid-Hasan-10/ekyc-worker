@@ -160,3 +160,39 @@ CREATE ROLE ekyc_audit_consumer LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCR
   NOCREATEROLE NOBYPASSRLS;
 GRANT USAGE ON SCHEMA audit TO ekyc_audit_consumer;
 GRANT USAGE ON SCHEMA shared TO ekyc_audit_consumer;
+
+-- ---------------------------------------------------------------------------
+-- The AUDIT RETENTION role (worker task 5.10).
+--
+-- The ONLY role that may DELETE an audit row. The consumer deliberately does
+-- NOT have DELETE: the audit trail is append-only by design (decision D20), and
+-- a role that writes audit rows must not be able to erase them.
+--
+-- The table-level grants are in the migration that creates the table
+-- (audit/V2__create_audit_retention.sql), because a GRANT on a table that does
+-- not exist yet fails — and this script runs BEFORE Flyway creates it.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_audit_retention LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA audit TO ekyc_audit_retention;
+
+-- ---------------------------------------------------------------------------
+-- The AUDIT DISCOVERY role — the platform's ONE BYPASSRLS exception.
+--
+-- It exists so the retention job can list the tenants that have audit rows. The
+-- obvious SELECT returns zero rows (the audit table's RLS policy is default-deny
+-- and this role is NOBYPASSRLS), so the job would silently purge nothing.
+--
+-- It owns audit.distinct_client_ids(), a SECURITY DEFINER function that returns
+-- the distinct client_ids and nothing else. It holds NO table privileges, and
+-- nothing logs in as it except the function's own execution.
+--
+-- BYPASSRLS, and NOT superuser: it needs to read past the policy, nothing more.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_audit_discovery NOLOGIN NOSUPERUSER NOCREATEDB
+  NOCREATEROLE BYPASSRLS;
+-- USAGE is REQUIRED: the function's body executes with its OWNER's privileges, and
+-- the body's `audit.audit_events` reference must resolve against the `audit` schema
+-- by that owner. Without it the function fails at runtime for every caller.
+-- Schema USAGE is only the right to RESOLVE names — it is not table access.
+GRANT USAGE ON SCHEMA audit TO ekyc_audit_discovery;
