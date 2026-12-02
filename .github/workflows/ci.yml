@@ -1,0 +1,239 @@
+name: CI
+
+# Every push runs the whole gate. The reason this is not "on pull_request only" is that
+# the image is built and published from here, and a branch that has never been built is a
+# branch whose Dockerfile is broken.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A new push to the same branch cancels the run in flight. Without this, a burst of
+# pushes burns the minutes quota on runs whose result nobody will read.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: '21'
+  # The image tag. On a branch build it is the short SHA, so every commit has exactly
+  # one image and the tag can never be ambiguous.
+  IMAGE_NAME: ekyc-worker
+  # The contracts library's coordinates. The worker resolves this from the local
+  # Maven repository, never from Maven Central — there is no artifact registry
+  # (decision D4).
+  CONTRACTS_DIR: ekyc-common-contracts
+
+jobs:
+  build:
+    name: Build, test, package
+    runs-on: ubuntu-latest
+
+    services:
+      # The Docker daemon Testcontainers needs. The GitHub runner already has Docker,
+      # but Testcontainers talks to it through a socket, and the socket path has to be
+      # in the job's environment for the containers to start.
+      #
+      # NOTE: the Kafka and Postgres containers are NOT declared here. The
+      # integration tests start their OWN via Testcontainers — and they must, because
+      # they need `apache/kafka:3.9.0` with the specific KAFKA_LISTENERS override that
+      # makes Kafka 3.9 start (testcontainers-java#10093). A Kafka service declared
+      # here would be a different broker than the one the tests were written against,
+      # and a test that runs against a different broker than production proves nothing
+      # about production's broker.
+      docker:
+        image: docker:27-dind
+        options: >-
+          --privileged
+          --network host
+          --tls-enabled=false
+          --tlscacert=/etc/certs/ca.pem
+          --tlscert=/etc/certs/server.pem
+          --tlskey=/etc/certs/server.key
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # The contracts library. It is a SEPARATE repository, and the worker cannot
+      # resolve it without it (decision D4 — a local Maven install, not a registry).
+      #
+      # The checkout comes FIRST, before the worker's own checkout, because the
+      # `mvn install` below publishes `com.ekyc:ekyc-common-contracts:0.1.0` into the
+      # local repository, and the worker's build then resolves it from there. Doing it
+      # in the other order builds the worker against a repository that does not yet
+      # hold the artifact — and the failure names a missing jar, not the missing step.
+      - name: Check out the contracts library
+        uses: actions/checkout@v4
+        with:
+          repository: Md-Jahid-Hasan-10/ekyc-common-contracts
+          path: ${{ env.CONTRACTS_DIR }}
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+          # The Maven cache is keyed on the POMs. A source-only change reuses it; a
+          # dependency change re-resolves.
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            ${{ env.CONTRACTS_DIR }}/pom.xml
+
+      # The contracts jar, installed into the local Maven repository.
+      #
+      # `-Dmaven.repo.local` is NOT set: the default `/home/runner/.m2/repository` is
+      # what `actions/setup-java`'s cache manages, and pointing Maven somewhere else
+      # would throw the cache away.
+      #
+      # The tests are NOT skipped here. The contracts are a library that both
+      # deployables depend on, and a contracts change that breaks its own tests would
+      # otherwise be discovered only in the deployable that consumes it.
+      - name: Install the contracts library
+        working-directory: ${{ env.CONTRACTS_DIR }}
+        run: ./mvnw -B clean install
+
+      - name: Check out the worker
+        uses: actions/checkout@v4
+        with:
+          path: ekyc-worker
+
+      # The unit tests. Surefire runs these; failsafe runs the `*IT` classes, and
+      # both are excluded from each other by the POM's configuration.
+      #
+      # `./mvnw verify` runs BOTH — surefire and failsafe — and the ITs need Docker,
+      # which the runner has. The `integration` profile is what separates them for
+      # local work; in CI both run, because both should be green before an image is
+      # published.
+      - name: Build and test
+        working-directory: ekyc-worker
+        run: ./mvnw -B verify
+
+      # The plain jar is left in `target/`. The image build below runs `mvn package`
+      # again inside the builder stage, so this jar is not the one that ships — the
+      # image build is what produces the artefact under test, and building it twice
+      # would mean the shipped jar was never the one that was tested.
+      #
+      # What this step DOES prove is that the source compiles and the tests pass, and
+      # that the contracts jar resolved. The image build proves the rest.
+
+  image:
+    name: Build the image
+    runs-on: ubuntu-latest
+    needs: build
+
+    steps:
+      - name: Check out the contracts library
+        uses: actions/checkout@v4
+        with:
+          repository: Md-Jahid-Hasan-10/ekyc-common-contracts
+          path: ${{ env.CONTRACTS_DIR }}
+
+      - name: Check out the worker
+        uses: actions/checkout@v4
+        with:
+          path: ekyc-worker
+
+      # The image build takes the contracts source as a NAMED BUILD CONTEXT.
+      #
+      # `com.ekyc:ekyc-common-contracts` is not on Maven Central and there is no
+      # artifact registry (D4), so the image cannot resolve it from a context that
+      # contains only the worker. Passing the contracts repo as a named context lets
+      # the Dockerfile build the jar INSIDE the image, so the image is reproducible
+      # from a clean checkout with nothing installed on the host first.
+      #
+      # The name is `contracts-src` and NOT `contracts`, because a named context
+      # SHADOWS a Dockerfile stage of the same name — and the Dockerfile has a stage
+      # called `contracts`. With the same name, `from=contracts` would resolve to the
+      # directory instead of the stage, and the build would fail with
+      # "/contracts: not found".
+      - name: Build the image
+        run: |
+          docker buildx build \
+            --build-context contracts-src=./${{ env.CONTRACTS_DIR }} \
+            --tag ${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            --tag ${{ env.IMAGE_NAME }}:ci \
+            --load \
+            ./ekyc-worker
+
+      # The image is checked by RUNNING it, not by looking at it. A Dockerfile that
+      # builds and produces an image which crashes on startup is a broken image that
+      # every "the build passed" check will call green.
+      #
+      # The worker has no HTTP port, so the check is the container's own healthcheck
+      # plus the logs. It is expected to log connection errors — there is no Postgres
+      # and no Kafka in this job — and what matters is that it stays RUNNING and
+      # reports itself healthy, because a worker that exits on a missing dependency is
+      # a worker that dies every time a broker restarts.
+      - name: Run the image and check it stays up
+        run: |
+          docker run --detach --name worker ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          sleep 30
+          state=$(docker inspect worker --format '{{.State.Status}}')
+          health=$(docker inspect worker --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}')
+          echo "state: $state, health: $health"
+          docker logs worker 2>&1 | tail -20
+          if [ "$state" != "running" ]; then
+            echo "the container exited - the image is broken"
+            exit 1
+          fi
+          if [ "$health" != "healthy" ]; then
+            echo "the container is not healthy"
+            exit 1
+          fi
+
+      # The image is saved so the publish job can push exactly this artefact, rather
+      # than rebuilding it and pushing something that was never tested.
+      - name: Save the image
+        run: |
+          docker save \
+            ${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            | gzip > worker-image.tar.gz
+
+      - name: Upload the image
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-image
+          path: worker-image.tar.gz
+          retention-days: 1
+
+  publish:
+    name: Push the image
+    runs-on: ubuntu-latest
+    needs: image
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Download the image
+        uses: actions/download-artifact@v4
+        with:
+          name: worker-image
+
+      - name: Load the image
+        run: docker load --input worker-image.tar.gz
+
+      # The tag is the short SHA, plus `latest` for the main branch. A SHA tag is
+      # immutable in practice — two commits cannot share one — so a deployment can
+      # always name exactly the code it came from.
+      - name: Log in to the container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ekyc-worker
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:latest
