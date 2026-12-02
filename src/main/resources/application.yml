@@ -119,3 +119,35 @@ logging:
   level:
     root: INFO
     com.ekyc: ${EKYC_LOG_LEVEL:INFO}
+  # ---------------------------------------------------------------------------
+  # The log format — task 4.2. ONE JSON OBJECT PER LINE.
+  #
+  # This is the worker's copy of the API's format, and the two MUST match. Hand-off H6
+  # requires ONE correlation ID to appear in the API's log, the worker's log AND the stored
+  # `audit_events` row — an incident is read by joining the two sides' lines on that ID.
+  # If the two sides spelled the field differently, or if one side omitted it on lines
+  # written outside a request, the join would silently drop lines and the trace would break
+  # at the seam with no error to show for it.
+  #
+  # `logstash` is Spring Boot's own structured format (Boot 3.4+), so the platform gets
+  # JSON logging without a third-party encoder and without a second dependency to keep in
+  # step between the two deployables.
+  # ---------------------------------------------------------------------------
+  structured:
+    format:
+      console: logstash
+    json:
+      # The MDC is NOT written by Boot's formatter.
+      #
+      # `com.ekyc.worker.common.JsonLoggingConfig` writes the four context fields itself,
+      # each with a defined behaviour when the MDC has no value for it. If Boot wrote the
+      # MDC too, every line would carry the field TWICE — and a JSON object with two
+      # `correlationId` keys is not something a log aggregator should have to parse.
+      #
+      # The correlation ID must be on EVERY line, including the ones written outside a
+      # request — a scheduled job, a retry of an event whose original request is long gone.
+      # Boot's MDC dump omits a key that is absent, so on those threads the field would
+      # simply vanish, and a field that is sometimes present and sometimes absent cannot be
+      # queried reliably.
+      context:
+        include: false

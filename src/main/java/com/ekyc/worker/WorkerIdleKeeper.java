@@ -2,6 +2,7 @@ package com.ekyc.worker;
 
 import java.util.concurrent.CountDownLatch;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
@@ -19,8 +20,17 @@ import org.springframework.stereotype.Component;
  *
  * <p>It is deliberately NOT an HTTP endpoint. The worker is not a web application and must
  * not become one.
+ *
+ * <p><strong>WHY IT IS SWITCHED OFF IN A TEST.</strong> The keeper blocks the
+ * {@link ApplicationReadyEvent} thread on a latch that is only released at shutdown — which
+ * is exactly what keeps the deployed process alive, and exactly what makes a Spring context
+ * test hang forever: the context never finishes loading, so no test ever runs. The switch
+ * exists so the worker behaves in a test the way the API does (a servlet application, which
+ * stays alive on its own) rather than the way a deployed worker does.
  */
 @Component
+@ConditionalOnProperty(
+        name = "ekyc.worker.idle-keeper.enabled", havingValue = "true", matchIfMissing = true)
 public class WorkerIdleKeeper {
 
     private final CountDownLatch shutdownLatch = new CountDownLatch(1);
