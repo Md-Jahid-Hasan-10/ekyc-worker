@@ -102,6 +102,23 @@ ekyc:
     publisher-username: ${EKYC_DB_USER_SHARED_PUBLISHER:ekyc_shared_publisher}
     publisher-password: ${EKYC_DB_PASSWORD_SHARED_PUBLISHER:ekyc_local_dev}
 
+    # The AUDIT CONSUMER's role.
+    #
+    # It is a separate role because the audit consumer writes to TWO schemas — `audit`
+    # (the audit rows) and `shared` (the dedup table) — and those two writes must commit
+    # TOGETHER. If the dedup row committed first and the audit row then failed, the event
+    # would be marked as processed while its audit row did not exist, and the retry would be
+    # swallowed as a duplicate. The audit row would be lost, silently.
+    #
+    # One Postgres connection CAN span both schemas, but one Spring transaction cannot span
+    # two DataSources. So there is one pool and one role, holding rights on both schemas.
+    #
+    # The role is narrow: USAGE on both schemas, SELECT and INSERT on both tables, and
+    # NOTHING else — no UPDATE, no DELETE, no DDL. The audit table stays append-only, so
+    # nobody who can reach it through this pool can rewrite history.
+    audit-consumer-username: ${EKYC_DB_USER_AUDIT_CONSUMER:ekyc_audit_consumer}
+    audit-consumer-password: ${EKYC_DB_PASSWORD_AUDIT_CONSUMER:ekyc_local_dev}
+
   # ---------------------------------------------------------------------------
   # The outbox publisher's poll interval.
   #

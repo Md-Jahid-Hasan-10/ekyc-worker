@@ -111,6 +111,42 @@ public class SchemaDataSourceProperties {
      */
     private String publisherPassword = "ekyc_local_dev";
 
+    /**
+     * The username of the AUDIT CONSUMER's role.
+     *
+     * <p><strong>Why this role exists separately from {@code ekyc_audit_app}.</strong> The
+     * audit consumer has to write to TWO schemas: {@code audit} (the audit rows) and
+     * {@code shared} (the dedup table). And those two writes must commit together — if the
+     * dedup row committed first and the audit row then failed, the event would be marked as
+     * processed while its audit row did not exist, and the retry would be swallowed as a
+     * duplicate. The audit row would be lost, silently.
+     *
+     * <p>One Postgres connection can span both schemas, so one transaction CAN cover both
+     * writes. But one Spring transaction cannot span two {@code DataSource}s — each
+     * transaction manager commits and rolls back its own connection independently. So the two
+     * writes must run on ONE pool, authenticated as ONE role that holds rights on both
+     * schemas.
+     *
+     * <p>That role is a deliberate, documented exception to the "one schema, one role"
+     * invariant. It is narrow: {@code USAGE} on {@code audit} and {@code shared},
+     * {@code SELECT, INSERT} on {@code audit.audit_events} and
+     * {@code shared.consumer_dedup}, and nothing else — no {@code UPDATE}, no
+     * {@code DELETE}, no DDL rights, and it owns neither schema. The tamper-evidence
+     * property of the audit table (nobody may modify or remove a row) is preserved, because
+     * the role still cannot {@code UPDATE} or {@code DELETE} an audit row.
+     *
+     * <p>The role is created by Jahid in {@code ekyc-api}'s task 5.4 (hand-off H4a, the same
+     * hand-off that creates {@link #publisherUsername}).
+     */
+    private String auditConsumerUsername = "ekyc_audit_consumer";
+
+    /**
+     * The password of the audit consumer's role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String auditConsumerPassword = "ekyc_local_dev";
+
     public String getUrl() {
         return url;
     }
@@ -189,6 +225,22 @@ public class SchemaDataSourceProperties {
 
     public void setPublisherPassword(String publisherPassword) {
         this.publisherPassword = publisherPassword;
+    }
+
+    public String getAuditConsumerUsername() {
+        return auditConsumerUsername;
+    }
+
+    public void setAuditConsumerUsername(String auditConsumerUsername) {
+        this.auditConsumerUsername = auditConsumerUsername;
+    }
+
+    public String getAuditConsumerPassword() {
+        return auditConsumerPassword;
+    }
+
+    public void setAuditConsumerPassword(String auditConsumerPassword) {
+        this.auditConsumerPassword = auditConsumerPassword;
     }
 
     /**

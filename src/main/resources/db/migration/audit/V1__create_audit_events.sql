@@ -91,6 +91,23 @@ GRANT USAGE ON SCHEMA audit TO ekyc_audit_app;
 GRANT SELECT, INSERT ON audit.audit_events TO ekyc_audit_app;
 
 -- ---------------------------------------------------------------------------
+-- The AUDIT CONSUMER's grant.
+--
+-- The audit consumer writes to `audit` AND to `shared` (the dedup table), and those two
+-- writes must commit together — so it needs rights on both schemas, which means it needs
+-- its own role rather than borrowing `ekyc_audit_app`.
+--
+-- The grants on `shared.consumer_dedup` that complete this picture are Jahid's (the
+-- `shared` schema's DDL is his — decision D8, hand-off H4a). The schema-level USAGE and the
+-- grant on THIS table are the worker's, because the audit schema is the worker's.
+--
+-- The same narrow rights as `ekyc_audit_app`: SELECT and INSERT only. NO UPDATE, NO
+-- DELETE. The role owns neither schema and has no DDL rights.
+-- ---------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA audit TO ekyc_audit_consumer;
+GRANT SELECT, INSERT ON audit.audit_events TO ekyc_audit_consumer;
+
+-- ---------------------------------------------------------------------------
 -- Row Level Security.
 --
 -- Every row has client_id, so RLS applies with the canonical policy — IN THIS
