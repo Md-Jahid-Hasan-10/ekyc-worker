@@ -99,3 +99,64 @@ CREATE ROLE ekyc_shared_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATE
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA shared AUTHORIZATION ekyc_shared_app;
 GRANT USAGE ON SCHEMA shared TO ekyc_shared_app;
+
+-- ---------------------------------------------------------------------------
+-- The outbox PUBLISHER's role.
+--
+-- The shared schema has two writers with DIFFERENT powers:
+--
+--   ekyc_shared_app       INSERT, SELECT  -- the OutboxWriter (task 5.2)
+--   ekyc_shared_publisher SELECT, UPDATE  -- the poller and publisher (task 5.3)
+--
+-- The publisher needs UPDATE because it stamps published_at, sets locked_until,
+-- counts attempts and records last_error. The writer must NOT have that power:
+-- a role that could UPDATE or DELETE outbox rows could rewrite or erase the
+-- record of an event that was pending — and a deleted outbox row is a deleted
+-- event with no trace that it was ever queued.
+--
+-- NO DELETE and NO DDL for either role. The publisher does not own the schema.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_shared_publisher LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA shared TO ekyc_shared_publisher;
+
+-- ---------------------------------------------------------------------------
+-- The AUDIT CONSUMER's role.
+--
+-- It is a SEPARATE role from ekyc_audit_app, and the reason is a pairing requirement.
+--
+-- The audit consumer writes to TWO schemas: `audit` (the audit rows) and `shared` (the
+-- dedup table). Those two writes must commit TOGETHER. If the dedup row committed first
+-- and the audit row then failed, the event would be marked as processed while its audit
+-- row did not exist — the retry would arrive, be recognised as a duplicate, and skipped,
+-- and the audit row would never be written. The event would be lost, silently.
+--
+-- One Postgres connection CAN span both schemas: a transaction is per-connection, and
+-- schemas are separated by grants rather than by connections. But one Spring transaction
+-- CANNOT span two DataSources — each transaction manager commits its own connection
+-- independently. So the two writes must share ONE pool, and that pool authenticates as ONE
+-- role holding rights on both schemas.
+--
+-- The rights are narrow:
+--
+--   ekyc_audit_app        audit only                 SELECT, INSERT on audit_events
+--   ekyc_shared_app      shared only                INSERT, SELECT on outbox + consumer_dedup
+--   ekyc_audit_consumer  BOTH audit and shared      SELECT, INSERT on both tables
+--
+-- NO UPDATE, NO DELETE and no DDL for the consumer role. It owns neither schema. The
+-- audit table stays append-only, so nobody who can reach it through this pool can rewrite
+-- history — which is the whole point of the tamper-evidence design (decision D20).
+--
+-- This role is created by Jahid in ekyc-api's task 5.4 (hand-off H4a, alongside
+-- ekyc_shared_publisher). The grants on shared.consumer_dedup below are part of that
+-- hand-off: the `shared` schema's DDL is Jahid's, not the worker's (decision D8).
+--
+-- NOTE: the grants on the TABLES are in the migrations, not here. This script runs BEFORE
+-- Flyway creates the tables, and a GRANT on a table that does not exist yet fails. The
+-- schema-level USAGE grants belong here; the table-level grants belong in the migration
+-- that creates the table — which is where the existing ones already are.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_audit_consumer LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA audit TO ekyc_audit_consumer;
+GRANT USAGE ON SCHEMA shared TO ekyc_audit_consumer;
