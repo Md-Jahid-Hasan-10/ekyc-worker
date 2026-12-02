@@ -224,6 +224,29 @@ public class SchemaDataSourceConfig {
     }
 
     /**
+     * The document schema's own {@link JdbcTemplate} — the UPLOAD role.
+     *
+     * <p><strong>WHY THIS IS A NAMED BEAN AND NOT A MAP ENTRY.</strong> The per-schema
+     * templates are also available as a {@code Map<String, JdbcTemplate>}, but a map entry
+     * cannot carry a qualifier: {@code @Qualifier("documentJdbcTemplate")} names a BEAN,
+     * and the map's keys are not bean names. So the {@code document} schema's template is
+     * also published under its own name, and that is the one the document module injects.
+     *
+     * <p><strong>WHY IT IS NOT THE SAME POOL AS THE SERVICE ROLE.</strong> The document
+     * schema's DataSource authenticates as {@code ekyc_document_app}, which has
+     * {@code SELECT} and {@code INSERT} on {@code document.documents} and nothing else. It
+     * can upload a document and read one. It cannot change one — and it certainly cannot
+     * delete one, because removing a document's ciphertext is a compliance action.
+     *
+     * <p>This bean is the reason the worker boots: without it, the document module's
+     * tenant-context helper has nothing to inject and the whole context fails to start.
+     */
+    @Bean
+    public JdbcTemplate documentJdbcTemplate(Map<String, DataSource> schemaDataSources) {
+        return new JdbcTemplate(schemaDataSources.get("document"));
+    }
+
+    /**
      * The document service's {@link JdbcTemplate}, over the service's DataSource.
      *
      * <p>Named distinctly from the per-schema {@code documentJdbcTemplate} so that no

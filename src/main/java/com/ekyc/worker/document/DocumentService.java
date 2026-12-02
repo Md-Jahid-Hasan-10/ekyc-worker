@@ -114,6 +114,11 @@ public class DocumentService {
     private final AuditEventWriter auditWriter;
 
     /**
+     * The quality gate.
+     */
+    private final QualityGate qualityGate;
+
+    /**
      * Creates the service.
      *
      * @param encryption    the encryption service
@@ -126,10 +131,29 @@ public class DocumentService {
             KeyManagementProvider keyManagement,
             DocumentStorageService storage,
             AuditEventWriter auditWriter) {
+        this(encryption, keyManagement, storage, auditWriter, new QualityGate());
+    }
+
+    /**
+     * Creates the service.
+     *
+     * @param encryption    the encryption service
+     * @param keyManagement the key management provider
+     * @param storage       the storage backend
+     * @param auditWriter   the audit writer
+     * @param qualityGate   the quality gate
+     */
+    public DocumentService(
+            DocumentEncryptionService encryption,
+            KeyManagementProvider keyManagement,
+            DocumentStorageService storage,
+            AuditEventWriter auditWriter,
+            QualityGate qualityGate) {
         this.encryption = encryption;
         this.keyManagement = keyManagement;
         this.storage = storage;
         this.auditWriter = auditWriter;
+        this.qualityGate = qualityGate;
     }
 
     /**
@@ -161,14 +185,26 @@ public class DocumentService {
      *
      * <ol>
      *   <li>the size is checked, before the bytes are buffered;
+     *   <li>the QUALITY GATE runs, before anything is encrypted or stored;
      *   <li>a fresh data key is generated, already wrapped by the KMS;
      *   <li>the document is encrypted with the plaintext half of that key;
      *   <li>the ciphertext, the tag, the IV and the WRAPPED half are stored.
      * </ol>
      *
-     * <p>The plaintext data key exists in this JVM's memory for the duration of step 3
+     * <p>The plaintext data key exists in this JVM's memory for the duration of step 4
      * and is discarded immediately afterwards. It is never stored, never logged, and
      * never transmitted. The wrapped half is useless without the KMS.
+     *
+     * <p><strong>WHY THE QUALITY GATE RUNS BEFORE THE ENCRYPTION RATHER THAN AFTER
+     * THE STORAGE.</strong> Because a rejected document is a document that should not
+     * exist. It will never be reviewed, never be OCR'd, and never be downloaded — so
+     * storing it, marking it {@code QUALITY_REJECTED} and leaving it there would put
+     * every bad capture into the primary database forever, which is exactly the growth
+     * risk R13 is about. Rejecting before the write means a bad capture costs one
+     * decode and no rows.
+     *
+     * <p>It also means the rejection is UNAVOIDABLE. A check that ran after the storage
+     * would have to be undone by a second write, and a second write can be skipped.
      *
      * @param clientId     the tenant
      * @param sessionId    the KYC session, or {@code null}
@@ -176,6 +212,7 @@ public class DocumentService {
      * @param mimeType     the content type
      * @param bytes        the ORIGINAL, unencrypted bytes
      * @return the stored document's id
+     * @throws DocumentQualityException if the capture fails the quality gate
      */
     public UUID upload(
             UUID clientId,
@@ -194,6 +231,17 @@ public class DocumentService {
         // one that saves the memory; this one is the backstop that guarantees the
         // invariant regardless of the call order.
         checkUploadSize(bytes.length);
+
+        // -- The quality gate. The AUTHORITATIVE check (task 8.13). ------------
+        //
+        // The browser's check (task 8.16) is a UX affordance. This one is the
+        // control, because a client can bypass anything that runs in a browser:
+        // the customer can turn the camera off and upload a file from their camera
+        // roll.
+        QualityGate.Assessment assessment = qualityGate.assess(bytes, mimeType);
+        if (!assessment.passed()) {
+            throw new DocumentQualityException(assessment.reason(), assessment.detail());
+        }
 
         KeyManagementProvider.GeneratedKey key = keyManagement.generateDataKey();
         DocumentEncryptionService.Encrypted encrypted = encryption.encrypt(bytes, key.plaintextKey());

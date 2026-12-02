@@ -205,12 +205,26 @@ public class DocumentConfig {
     }
 
     /**
+     * The quality gate.
+     *
+     * <p>A stateless singleton — it holds only the thresholds, which are read from the
+     * contracts jar's {@code capture-quality.json} at construction.
+     *
+     * @return the quality gate
+     */
+    @Bean
+    public QualityGate qualityGate() {
+        return new QualityGate();
+    }
+
+    /**
      * The document service.
      *
      * @param encryption    the encryption service
      * @param keyManagement the key management provider
      * @param storage       the storage backend
      * @param auditWriter   the audit writer
+     * @param qualityGate   the quality gate
      * @return the document service
      */
     @Bean
@@ -218,8 +232,9 @@ public class DocumentConfig {
             DocumentEncryptionService encryption,
             KeyManagementProvider keyManagement,
             DocumentStorageService storage,
-            AuditEventWriter auditWriter) {
-        return new DocumentService(encryption, keyManagement, storage, auditWriter);
+            AuditEventWriter auditWriter,
+            QualityGate qualityGate) {
+        return new DocumentService(encryption, keyManagement, storage, auditWriter, qualityGate);
     }
 
     /**

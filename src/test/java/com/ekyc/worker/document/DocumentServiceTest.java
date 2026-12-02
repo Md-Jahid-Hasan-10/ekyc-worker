@@ -53,6 +53,49 @@ class DocumentServiceTest {
         clientId = UUID.randomUUID();
     }
 
+    /**
+     * A document image that PASSES the quality gate.
+     *
+     * <p><strong>WHY THIS IS A REAL IMAGE AND NOT A BYTE STRING.</strong> Because the
+     * service now runs the quality gate before it stores anything (task 8.13), and
+     * that gate decodes the bytes. A byte string like {@code "the bytes of an ID
+     * document"} is not an image, so the gate refuses it — and the tests in this class
+     * are about ENCRYPTION and STORAGE, not about the gate.
+     *
+     * <p>Using a real image rather than a stubbed gate keeps the production wiring
+     * honest: there is no test-only seam through which a caller could bypass the
+     * check. The gate's own behaviour is proved separately, in {@code QualityGateTest}
+     * and in {@code DocumentQualityGateIT}.
+     *
+     * @return the bytes of a synthetic document that passes the gate
+     */
+    private static byte[] aDocumentThatPasses() {
+        return encode(CaptureFixtures.Options.clean());
+    }
+
+    /**
+     * A document image that FAILS the quality gate.
+     *
+     * @param options the fixture's options — the defect to inject
+     * @return the bytes of a synthetic document the gate refuses
+     */
+    private static byte[] aDocumentThatDoesNotPass(CaptureFixtures.Options options) {
+        return encode(options);
+    }
+
+    /**
+     * Encodes a fixture as a JPEG.
+     */
+    private static byte[] encode(CaptureFixtures.Options options) {
+        try {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            javax.imageio.ImageIO.write(CaptureFixtures.draw(options), "jpg", out);
+            return out.toByteArray();
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("the fixture could not be encoded", e);
+        }
+    }
+
     @Nested
     @DisplayName("the upload")
     class TheUpload {
@@ -60,7 +103,7 @@ class DocumentServiceTest {
         @Test
         @DisplayName("an upload can be downloaded and is the original bytes")
         void anUploadRoundTrips() {
-            byte[] bytes = "the bytes of an ID document".getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = aDocumentThatPasses();
 
             UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", bytes);
 
@@ -70,7 +113,7 @@ class DocumentServiceTest {
         @Test
         @DisplayName("the stored bytes are NOT the uploaded bytes")
         void theStoredBytesAreEncrypted() {
-            byte[] bytes = "the bytes of an ID document".getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = aDocumentThatPasses();
 
             UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", bytes);
 
@@ -83,7 +126,7 @@ class DocumentServiceTest {
         @Test
         @DisplayName("the upload is audited")
         void theUploadIsAudited() {
-            service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", "bytes".getBytes(StandardCharsets.UTF_8));
+            service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", aDocumentThatPasses());
 
             assertThat(audit.events).hasSize(1);
             assertThat(audit.events.get(0).eventType()).isEqualTo(DocumentService.EVENT_DOCUMENT_UPLOADED);
@@ -93,12 +136,94 @@ class DocumentServiceTest {
         @Test
         @DisplayName("the recorded hash is the hash of the PLAINTEXT")
         void theRecordedHashIsOverThePlaintext() {
-            byte[] bytes = "the bytes of an ID document".getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = aDocumentThatPasses();
 
             UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", bytes);
 
             assertThat(storage.stored.get(id).metadata().sha256Hash())
                     .isEqualTo(encryption.sha256Hex(bytes));
+        }
+    }
+
+    @Nested
+    @DisplayName("the quality gate on the upload path")
+    class TheQualityGateOnTheUploadPath {
+
+        @Test
+        @DisplayName("a poor capture is refused with a SPECIFIC reason")
+        void aPoorCaptureIsRefusedWithASpecificReason() {
+            byte[] blurred = aDocumentThatDoesNotPass(CaptureFixtures.Options.blurred(6));
+
+            assertThatThrownBy(() ->
+                    service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", blurred))
+                    .isInstanceOf(DocumentQualityException.class)
+                    .satisfies(thrown -> assertThat(((DocumentQualityException) thrown).reason())
+                            .isEqualTo(QualityGate.QualityFailureReason.BLURRY));
+        }
+
+        @Test
+        @DisplayName("the refusal carries the DOCUMENT_QUALITY_FAILED reason code")
+        void theRefusalCarriesTheUmbrellaReasonCode() {
+            byte[] blurred = aDocumentThatDoesNotPass(CaptureFixtures.Options.blurred(6));
+
+            assertThatThrownBy(() ->
+                    service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", blurred))
+                    .isInstanceOf(DocumentQualityException.class)
+                    .satisfies(thrown -> assertThat(((DocumentQualityException) thrown).reasonCode())
+                            .isEqualTo(com.ekyc.contracts.domain.ReasonCode.DOCUMENT_QUALITY_FAILED));
+        }
+
+        @Test
+        @DisplayName("a refused capture is NOT STORED")
+        void aRefusedCaptureIsNotStored() {
+            // This is the point of running the gate BEFORE the write rather than after
+            // it. A rejected document should not exist: it will never be reviewed, so
+            // storing it would put every bad capture into the primary database
+            // forever — which is the growth risk R13 is about.
+            byte[] blurred = aDocumentThatDoesNotPass(CaptureFixtures.Options.blurred(6));
+
+            assertThatThrownBy(() ->
+                    service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", blurred))
+                    .isInstanceOf(DocumentQualityException.class);
+
+            assertThat(storage.stored).isEmpty();
+        }
+
+        @Test
+        @DisplayName("a refused capture is NOT audited as an upload")
+        void aRefusedCaptureIsNotAuditedAsAnUpload() {
+            // The audit trail records what HAPPENED. A capture that was refused never
+            // became a document, so writing an "uploaded" event for it would put a
+            // false record in the trail — and the trail is tamper-evident, so a false
+            // record in it is a permanent false record.
+            byte[] blurred = aDocumentThatDoesNotPass(CaptureFixtures.Options.blurred(6));
+
+            assertThatThrownBy(() ->
+                    service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", blurred))
+                    .isInstanceOf(DocumentQualityException.class);
+
+            assertThat(audit.events).isEmpty();
+        }
+
+        @Test
+        @DisplayName("the refusal message tells the customer what to do")
+        void theRefusalMessageTellsTheCustomerWhatToDo() {
+            byte[] blurred = aDocumentThatDoesNotPass(CaptureFixtures.Options.blurred(6));
+
+            assertThatThrownBy(() ->
+                    service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", blurred))
+                    .isInstanceOf(DocumentQualityException.class)
+                    .hasMessageContaining("blurry");
+        }
+
+        @Test
+        @DisplayName("a non-image file is refused")
+        void aNonImageFileIsRefused() {
+            assertThatThrownBy(() -> service.upload(clientId, UUID.randomUUID(), "FRONT",
+                    "application/pdf", "%PDF-1.4".getBytes(StandardCharsets.UTF_8)))
+                    .isInstanceOf(DocumentQualityException.class)
+                    .satisfies(thrown -> assertThat(((DocumentQualityException) thrown).reason())
+                            .isEqualTo(QualityGate.QualityFailureReason.UNSUPPORTED_MIME_TYPE));
         }
     }
 
@@ -167,7 +292,7 @@ class DocumentServiceTest {
         @Test
         @DisplayName("another tenant cannot decrypt the document")
         void anotherTenantCannotDecrypt() {
-            byte[] bytes = "the bytes of an ID document".getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = aDocumentThatPasses();
             UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", bytes);
 
             UUID otherClient = UUID.randomUUID();
@@ -185,7 +310,7 @@ class DocumentServiceTest {
         @Test
         @DisplayName("each tenant gets its own data key")
         void eachTenantGetsItsOwnDataKey() {
-            byte[] bytes = "the bytes of an ID document".getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = aDocumentThatPasses();
 
             UUID tenantAsDocument = service.upload(
                     clientId, UUID.randomUUID(), "FRONT", "image/jpeg", bytes);
@@ -210,7 +335,7 @@ class DocumentServiceTest {
         @Test
         @DisplayName("the download is audited")
         void theDownloadIsAudited() {
-            UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", "bytes".getBytes(StandardCharsets.UTF_8));
+            UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", aDocumentThatPasses());
 
             service.auditDownload(clientId, id, "user-42");
 
@@ -225,7 +350,7 @@ class DocumentServiceTest {
         @Test
         @DisplayName("the audit entry names the document that was downloaded")
         void theAuditEntryNamesTheDocument() {
-            UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", "bytes".getBytes(StandardCharsets.UTF_8));
+            UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", aDocumentThatPasses());
 
             service.auditDownload(clientId, id, "user-42");
 
@@ -248,7 +373,7 @@ class DocumentServiceTest {
         @Test
         @DisplayName("the URL is generated for the document")
         void theUrlIsGenerated() {
-            UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", "bytes".getBytes(StandardCharsets.UTF_8));
+            UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", aDocumentThatPasses());
 
             assertThat(service.signedDownloadUrl(clientId, id)).contains(id.toString());
         }
@@ -261,7 +386,7 @@ class DocumentServiceTest {
         @Test
         @DisplayName("a document whose hash does not match is refused")
         void aSubstitutedDocumentIsRefused() {
-            byte[] bytes = "the bytes of an ID document".getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = aDocumentThatPasses();
             UUID id = service.upload(clientId, UUID.randomUUID(), "FRONT", "image/jpeg", bytes);
 
             // Substitute the row's hash for a DIFFERENT document's hash. The

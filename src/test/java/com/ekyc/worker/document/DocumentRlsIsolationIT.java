@@ -112,6 +112,46 @@ class DocumentRlsIsolationIT {
         return new JdbcTemplate(documentDataSource());
     }
 
+    /**
+     * A document image that PASSES the quality gate.
+     *
+     * <p><strong>WHY A REAL IMAGE AND NOT A BYTE STRING.</strong> Because the service
+     * runs the quality gate before it stores anything (task 8.13), and the gate
+     * decodes the bytes. A byte string is not an image, so the gate refuses it — and
+     * these tests are about the DATABASE's tenant isolation, not about the gate.
+     *
+     * <p>Using a real image keeps the production wiring honest: there is no
+     * test-only seam through which a caller could bypass the check.
+     *
+     * @return the bytes of a synthetic document that passes the gate
+     */
+    private static byte[] aDocumentThatPasses() {
+        return encode(CaptureFixtures.Options.clean());
+    }
+
+    /**
+     * A document image that FAILS the quality gate.
+     *
+     * @param options the fixture's options — the defect to inject
+     * @return the bytes of a synthetic document the gate refuses
+     */
+    private static byte[] aDocumentThatDoesNotPass(CaptureFixtures.Options options) {
+        return encode(options);
+    }
+
+    /**
+     * Encodes a fixture as a JPEG.
+     */
+    private static byte[] encode(CaptureFixtures.Options options) {
+        try {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            javax.imageio.ImageIO.write(CaptureFixtures.draw(options), "jpg", out);
+            return out.toByteArray();
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("the fixture could not be encoded", e);
+        }
+    }
+
     private static TransactionTemplate transactionTemplate() {
         return new TransactionTemplate(new DataSourceTransactionManager(documentDataSource()));
     }
@@ -356,7 +396,7 @@ class DocumentRlsIsolationIT {
     @DisplayName("the service stores a document and reads it back")
     void theServiceRoundTripsAgainstTheRealDatabase() {
         UUID tenantA = UUID.randomUUID();
-        byte[] bytes = "the bytes of an ID document".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] bytes = aDocumentThatPasses();
 
         PostgresDocumentStorage storage = storage();
         DocumentService service = new DocumentService(
@@ -382,7 +422,7 @@ class DocumentRlsIsolationIT {
     void theServiceRefusesAnotherTenantsDocument() {
         UUID tenantA = UUID.randomUUID();
         UUID tenantB = UUID.randomUUID();
-        byte[] bytes = "the bytes of an ID document".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] bytes = aDocumentThatPasses();
 
         PostgresDocumentStorage storage = storage();
         DocumentService service = new DocumentService(
@@ -412,7 +452,7 @@ class DocumentRlsIsolationIT {
     @DisplayName("the stored bytes are CIPHERTEXT in the real database")
     void theStoredBytesAreCiphertextInTheRealDatabase() {
         UUID tenantA = UUID.randomUUID();
-        byte[] bytes = "the bytes of an ID document".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] bytes = aDocumentThatPasses();
 
         PostgresDocumentStorage storage = storage();
         DocumentService service = new DocumentService(
@@ -436,6 +476,74 @@ class DocumentRlsIsolationIT {
         assertThat(new String(storedBytes, java.nio.charset.StandardCharsets.UTF_8))
                 .as("the stored bytes must not contain the plaintext")
                 .doesNotContain("ID document");
+    }
+
+    // ---------------------------------------------------------------------
+    // The quality gate against the real database.
+    //
+    // The unit tests prove the gate's DECISION. These prove the gate is WIRED IN,
+    // and — more importantly — that a refused capture leaves NO ROW behind.
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a poor capture is refused and NO ROW IS LEFT in the database")
+    void aPoorCaptureLeavesNoRowInTheDatabase() {
+        // THIS IS THE PROPERTY THAT MATTERS MOST.
+        //
+        // A rejected document is a document that should not exist: it will never be
+        // reviewed, never be OCR'd, never be downloaded. If the gate ran AFTER the
+        // write, every bad capture would sit in the primary database forever — which
+        // is exactly the growth risk R13 is about, and it would grow fastest for the
+        // customers whose cameras produce the worst captures.
+        //
+        // The row is counted as the OWNER, because the application role's RLS policy
+        // would hide a row that the owner can see — and a test that counted zero rows
+        // through a filtered view would pass even if the row were there.
+        UUID tenantA = UUID.randomUUID();
+        byte[] blurred = aDocumentThatDoesNotPass(CaptureFixtures.Options.blurred(6));
+
+        PostgresDocumentStorage storage = storage();
+        DocumentService service = new DocumentService(
+                new DocumentEncryptionService(), keyManagement(), storage, event -> { });
+
+        assertThatThrownBy(() -> transactionTemplate().execute(status -> {
+            setTenantContext(tenantA);
+            return service.upload(tenantA, UUID.randomUUID(), "FRONT", "image/jpeg", blurred);
+        }))
+                .isInstanceOf(DocumentQualityException.class)
+                .satisfies(thrown -> assertThat(((DocumentQualityException) thrown).reason())
+                        .isEqualTo(QualityGate.QualityFailureReason.BLURRY));
+
+        Integer rows = ownerQueryForInt(
+                "SELECT count(*) FROM document.documents WHERE client_id = '" + tenantA + "'");
+
+        assertThat(rows)
+                .as("a refused capture must leave NO row — not a row with a "
+                        + "QUALITY_REJECTED status, not a row at all")
+                .isZero();
+    }
+
+    @Test
+    @DisplayName("a good capture DOES leave a row, so the count above is not vacuous")
+    void aGoodCaptureLeavesARow() {
+        // The control for the test above. Without it, "no row" could be true because
+        // the upload never worked at all, and the test would be proving nothing.
+        UUID tenantA = UUID.randomUUID();
+        byte[] bytes = aDocumentThatPasses();
+
+        PostgresDocumentStorage storage = storage();
+        DocumentService service = new DocumentService(
+                new DocumentEncryptionService(), keyManagement(), storage, event -> { });
+
+        transactionTemplate().executeWithoutResult(status -> {
+            setTenantContext(tenantA);
+            service.upload(tenantA, UUID.randomUUID(), "FRONT", "image/jpeg", bytes);
+        });
+
+        Integer rows = ownerQueryForInt(
+                "SELECT count(*) FROM document.documents WHERE client_id = '" + tenantA + "'");
+
+        assertThat(rows).isOne();
     }
 
     // ---------------------------------------------------------------------
@@ -621,6 +729,31 @@ class DocumentRlsIsolationIT {
                 throw new AssertionError("no row for: " + sql);
             }
             return rs.getBytes(1);
+        } catch (SQLException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * Runs a query as the OWNER and returns the single integer it produced.
+     *
+     * <p><strong>WHY THE OWNER AND NOT THE APPLICATION ROLE.</strong> Because the
+     * application role's RLS policy hides the rows it is not entitled to. A test that
+     * counted rows through the application role would report zero for a row that IS
+     * there, and would therefore pass for the wrong reason. The owner sees every row,
+     * so a zero from the owner means there is genuinely nothing.
+     *
+     * @param sql the query
+     * @return the integer the query produced
+     */
+    private Integer ownerQueryForInt(String sql) {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+            ResultSet rs = statement.executeQuery(sql);
+            if (!rs.next()) {
+                throw new AssertionError("no row for: " + sql);
+            }
+            return rs.getInt(1);
         } catch (SQLException e) {
             throw new AssertionError(e);
         }
