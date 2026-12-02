@@ -56,3 +56,17 @@ CREATE TABLE shared.consumer_dedup (
 --  known, accepted gap, not an oversight: an over-large table is a smaller problem than a
 --  consumer role that can erase the record of which events it has processed.)
 GRANT INSERT, SELECT ON shared.consumer_dedup TO ekyc_shared_app;
+
+-- The AUDIT CONSUMER's grant on this table.
+--
+-- The audit consumer writes to `audit` AND to `shared` (this table), and those two writes
+-- must commit together — so it holds rights on both schemas, which means it needs its own
+-- role rather than borrowing `ekyc_shared_app`.
+--
+-- INSERT is the deduplication mechanism. SELECT is there so the consumer can look up what
+-- it has already processed. NEVER UPDATE, NEVER DELETE, and no DDL rights.
+--
+-- In PRODUCTION this grant belongs in ekyc-api's V3__create_consumer_dedup.sql, because
+-- the `shared` schema's DDL is Jahid's (decision D8, hand-off H4a). It is here in the test
+-- fixture because the fixture stands in for that migration until the two are reconciled.
+GRANT INSERT, SELECT ON shared.consumer_dedup TO ekyc_audit_consumer;
