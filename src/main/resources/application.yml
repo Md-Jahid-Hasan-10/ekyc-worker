@@ -246,6 +246,47 @@ ekyc:
       session-token: ${EKYC_AWS_SESSION_TOKEN:}
 
   # ---------------------------------------------------------------------------
+  # The OCR engine.
+  #
+  # WHY THE ENGINE IS A PROPERTY. MASTER.md's capability 12 requires every external
+  # capability to sit behind an interface with a dummy and a real implementation,
+  # swappable "by configuration, with no code change". OCR is the one most likely
+  # to be swapped — the commercial vendor evaluation is a Stage 11 item — so the
+  # seam has to be real.
+  #
+  # WHY THE DEFAULT IS THE MOCK. A developer on a laptop has no native Tesseract
+  # library installed, so a default of `tesseract` would make the worker fail to
+  # start on every development machine with a native-library error that says
+  # nothing about the cause. The mock is LABELLED — every result it produces
+  # carries the engine name — so a deployment that forgot to configure the engine
+  # is running a labelled mock rather than a silent one.
+  #
+  # And the `prod` profile refuses BOTH the mock and the OSS Tesseract engine,
+  # because MASTER.md's R15 says "prod refuses mock/OSS" and because no accuracy
+  # measurement against a real labelled dataset has been made yet (R2 — the
+  # dataset is business-owned and may never arrive).
+  # ---------------------------------------------------------------------------
+  ocr:
+    # `mock` or `tesseract`. An UNRECOGNISED value is a startup failure, not a
+    # silent fallback: a misspelled property that quietly fell back to the mock
+    # would put synthetic readings in front of a bank.
+    engine: ${EKYC_OCR_ENGINE:mock}
+
+    # Whether the document is preprocessed before the engine reads it. Deskew is
+    # the dominant OCR error source for photographed documents, so this is on.
+    preprocess: ${EKYC_OCR_PREPROCESS:true}
+
+    # The Tesseract language data directory. EMPTY means "use TESSDATA_PREFIX if
+    # it is set, and the runtime image's path if it is not" — which is the path
+    # the Dockerfile creates.
+    data-path: ${EKYC_OCR_DATA_PATH:}
+
+    # `ben+eng`. A Bangladeshi document mixes the two scripts: the labels and the
+    # personal details are in Bangla, the document number and the MRZ are in Latin.
+    # A Bengali-only model cannot read the Latin half.
+    language: ${EKYC_OCR_LANGUAGE:ben+eng}
+
+  # ---------------------------------------------------------------------------
   # The outbox publisher's poll interval.
   #
   # How often the worker claims a batch of unpublished outbox rows and publishes them.
