@@ -71,6 +71,14 @@ import org.springframework.transaction.support.TransactionTemplate;
  * transaction, one commit. This is a deliberate exception to the "one schema, one role"
  * invariant, and it is documented in the {@link AuditConsumerConfig} that builds it.
  *
+ * <p><strong>And the same reasoning applies to the projection (task 5.13).</strong> The
+ * projection row lives in {@code workflow}, which the worker does not own. If the
+ * projection insert went through a second pool, it would get a second connection and a
+ * second commit — and the audit row and its projection could end up on opposite sides of a
+ * crash. So the projection is written through a second {@code JdbcTemplate} over the SAME
+ * DataSource instance, and the role's third schema holds exactly one privilege:
+ * {@code INSERT} on {@code workflow.audit_projection}, and nothing else.
+ *
  * <p><strong>The envelope is the contracts type.</strong> {@code EventEnvelope} lives in
  * {@code ekyc-common-contracts} and is used directly — never copied. The contract is the
  * single definition of what an event looks like, and a second copy would drift silently:
@@ -125,6 +133,8 @@ public class AuditEventListener {
 
     private final AuditEventWriter writer;
 
+    private final AuditProjectionWriter projectionWriter;
+
     private final TransactionTemplate transactionTemplate;
 
     private final TenantContext tenantContext;
@@ -136,17 +146,21 @@ public class AuditEventListener {
      *                           uses — so that the two inserts share one transaction
      * @param writer             the audit writer; it joins the caller's transaction and must
      *                           not open one of its own
-     * @param transactionTemplate the template that runs the dedup insert and the audit write
-     *                           as one transaction
+     * @param projectionWriter   the read-projection writer (task 5.13); it joins the same
+     *                           transaction, and must not open one of its own
+     * @param transactionTemplate the template that runs the dedup insert, the audit write
+     *                           and the projection write as one transaction
      * @param tenantContext      sets the tenant context, which the RLS policies read
      */
     public AuditEventListener(
             ConsumerDedupService dedupService,
             AuditEventWriter writer,
+            AuditProjectionWriter projectionWriter,
             TransactionTemplate transactionTemplate,
             TenantContext tenantContext) {
         this.dedupService = dedupService;
         this.writer = writer;
+        this.projectionWriter = projectionWriter;
         this.transactionTemplate = transactionTemplate;
         this.tenantContext = tenantContext;
     }
@@ -212,10 +226,19 @@ public class AuditEventListener {
      *
      * <p><strong>The order is load-bearing.</strong> The tenant context is set FIRST,
      * because the RLS policies read it and an insert without it is denied by the database.
-     * Then the dedup insert, whose OUTCOME is the decision. Then the audit write.
+     * Then the dedup insert, whose OUTCOME is the decision. Then the audit write. Then the
+     * projection write (task 5.13), which reads the audit row back.
      *
-     * <p>All three run inside one transaction, so a failure in the audit write rolls the
-     * dedup row back with it, and the retry is not swallowed as a duplicate.
+     * <p>All FOUR run inside one transaction, so a failure in the projection write rolls the
+     * dedup row and the audit row back with it, and the retry is not swallowed as a
+     * duplicate.
+     *
+     * <p><strong>Why the projection write comes AFTER the audit write.</strong> The
+     * projection is a copy of the audit row, made by the database with a single
+     * {@code INSERT ... SELECT}. The audit row has to exist before that statement can
+     * read it. Putting the projection first would insert a row copied from nothing, and
+     * the projection writer's own check would turn that into a failure — which is the
+     * right outcome, but a confusing way to get there.
      */
     private void store(AuditEvent event) {
         transactionTemplate.executeWithoutResult(status -> {
@@ -232,6 +255,12 @@ public class AuditEventListener {
             }
 
             writer.append(event);
+
+            // The projection, in the SAME transaction. If this fails, the audit row is
+            // rolled back with it — because a decision trail that exists in one schema and
+            // not the other is exactly the divergence task 5.13 exists to prevent.
+            projectionWriter.append(event.eventId());
+
             log.info("recorded audit event {} of type {} for client {}",
                     event.eventId(), event.eventType(), event.clientId());
         });
