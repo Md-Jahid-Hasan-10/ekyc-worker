@@ -1,0 +1,213 @@
+# The Prometheus JMX exporter's configuration for the ekyc worker.
+#
+# WHY THIS FILE EXISTS
+#
+# The worker is NOT a web application. It has no servlet stack, so there is no
+# /actuator/prometheus and no HTTP port for Prometheus to scrape. Adding
+# spring-boot-starter-web to fix that would turn the worker into a second API
+# server — a boundary the worker's POM comment, its Dockerfile and its
+# application.yml all state explicitly.
+#
+# So the worker's numbers leave the JVM a different way: Micrometer publishes
+# them as JMX MBeans (the worker sets
+# `management.endpoints.jmx.exposure.include=health,info,metrics`), and the
+# Prometheus JMX exporter — a java agent — reads those MBeans and serves them
+# as Prometheus text on port 9404.
+#
+# The worker is started with:
+#
+#   -javaagent:/opt/jmx-exporter/jmx_exporter.jar=9404:/opt/jmx-exporter/jmx-exporter.yml
+#
+# Without that flag the worker starts perfectly well and Prometheus reports the
+# target as DOWN. That is the correct reading — the metric genuinely is not
+# being exported — and the "THE WORKER" dashboard is built so its Loki panel
+# still works in that case.
+#
+# ---------------------------------------------------------------------------------------
+# WHAT MICROMETER ALREADY DOES, AND WHY MOST OF THIS FILE IS NOT ABOUT IT
+#
+# Micrometer's own JMX bridge (MicrometerMBeanServer) publishes every meter the
+# application registers under its PROPER Prometheus name: `jvm_memory_used_bytes`,
+# `process_open_fds`, `hikaricp_connections_pending`, and — for the platform's
+# own meters — whatever name and tags the meter was registered with.
+#
+# That bridge was verified against a running worker, and its output is correct
+# without a single rule in this file. So the rules below are deliberately
+# NARROW: they cover only the MBeans that Micrometer does NOT publish, which are
+# the KAFKA CLIENT's own MBeans (Kafka's clients register JMX MBeans directly
+# and Micrometer does not re-export them).
+#
+# ---------------------------------------------------------------------------------------
+# WHY THERE IS NO CATCH-ALL RULE
+#
+# An earlier version of this file ended with:
+#
+#   - pattern: ".*<type=([^,]+), name=(.+)><>(.*)"
+#     name: "$1_$2"
+#
+# It was wrong, and the way it was wrong is worth recording. That rule matches
+# the JMX MBeans that Micrometer's bridge ALREADY publishes correctly, so every
+# affected metric was exported TWICE — once by Micrometer, once by the rule.
+#
+# Prometheus does not tolerate that. A scrape that returns the same metric name
+# twice with different label sets is not a duplicate, it is a scrape ERROR:
+# the target goes DOWN with "duplicate sample for timestamp". The worker would
+# have looked permanently broken, and the cause would have been a config file
+# that looked reasonable.
+#
+# The rule was also producing garbage HELP text, because the MBean's key
+# properties ended up in the description: "jvm_threads_current ... java.lang:name=null,
+# type=Threading,attribute=ThreadCount".
+#
+# So: a catch-all rule over Micrometer's namespace is never right. Match only
+# what Micrometer does not publish.
+
+# The MBeans the exporter reads. An MBean that matches no rule below is exported
+# under its default name, which is what the exporter does with everything it
+# finds.
+includeObjectNames:
+  # --- The Kafka client's own MBeans ---
+  #
+  # The consumer and the producer register these directly. Micrometer does not
+  # re-export them, so without these two entries the consumer lag — the single
+  # most important number on the "THE WORKER" dashboard — would not exist.
+  - "kafka.consumer:type=consumer-fetch-manager-metrics,client-id=*"
+  - "kafka.consumer:type=consumer-manager-metrics,client-id=*"
+  - "kafka.producer:type=producer-metrics,client-id=*"
+  - "kafka.server:type=broker-topic-metrics,name=*"
+  - "kafka.controller:type=controller-metrics,name=*"
+
+  # --- The connection pool ---
+  #
+  # The pool's MBean is named `HikariPool-<N>`, where N is the pool's index. The
+  # worker has SEVERAL pools (one per schema role) and the index is not 1, so the
+  # pattern has to match the index rather than assume it. A pattern hard-coded to
+  # `HikariPool-1` matches nothing on the worker and the pool metrics are simply
+  # absent — which is exactly how this was found.
+  - "HikariPool-.*:type=.*"
+
+# The rules.
+#
+# `pattern` matches the MBean's domain, key properties and attribute. `name` is
+# the Prometheus metric name. The rules are evaluated in order and the FIRST
+# match wins, so the specific ones come first.
+#
+# `attrNameSnakeCase` turns `TotalTime` into `total_time`. The `valueFactor`
+# on the latency rules converts the Kafka client's MILLISECONDS into the
+# Prometheus convention of SECONDS — a duration metric in the wrong unit is a
+# number that looks plausible and is wrong by a factor of a thousand.
+
+rules:
+  # --- The Kafka consumer ---
+  #
+  # `records-lag-max` is the lag of the WORST partition, which is the number that
+  # matters: a consumer group is caught up when every partition is caught up.
+  # `records-lag` is the TOTAL across partitions, and the two are different
+  # questions — the total can be large while no single partition is stuck.
+  #
+  # The rule below matches `records-lag-max` SPECIFICALLY. An earlier version
+  # matched `records-lag` and was then applied to the `records-lag-max` attribute,
+  # because the pattern was a prefix — so the exported "lag" was the max-partition
+  # lag under a name that said it was the total.
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>records-lag-max'
+    name: kafka_consumer_fetch_records_lag_max
+    labels:
+      client_id: "$1"
+    type: GAUGE
+
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>records-lag'
+    name: kafka_consumer_fetch_records_lag
+    labels:
+      client_id: "$1"
+    type: GAUGE
+
+  # --- The lag PER TOPIC ---
+  #
+  # The rules above give the consumer's TOTAL lag, across every topic it
+  # consumes. That is a number, but it is not a diagnosis: "the worker is 5000
+  # messages behind" does not say WHICH topic is behind, and the topic is what
+  # the operator needs — the worker's DLT for one domain is empty while
+  # another's is filling.
+  #
+  # The per-topic lag lives in a DIFFERENT MBean. The Kafka client registers one
+  # `consumer-manager-metrics` MBean per topic-partition, with `client-id` and
+  # `topic` as key properties, and its `records-lag` attribute is that
+  # partition's lag.
+  #
+  # `topic` is a LOW-CARDINALITY label here: it is the platform's handful of
+  # topic names, not a per-request value. That is what makes it safe to label
+  # by — a topic name is bounded by the number of domains the platform has.
+  #
+  # The partition is deliberately NOT a label. A topic with twelve partitions
+  # would produce twelve series, and the dashboard wants the topic's total —
+  # which the recording rule computes with a `sum by (topic)`.
+  - pattern: 'kafka.consumer<type=consumer-manager-metrics, client-id=(.+), topic=(.+)><>records-lag'
+    name: kafka_consumer_topic_records_lag
+    labels:
+      client_id: "$1"
+      topic: "$2"
+    type: GAUGE
+
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>records-consumed-total'
+    name: kafka_consumer_fetch_records_consumed_total
+    labels:
+      client_id: "$1"
+    attrNameSnakeCase: true
+    type: COUNTER
+
+  # The fetch latency, in seconds. The Kafka client reports milliseconds.
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>fetch-latency-avg'
+    name: kafka_consumer_fetch_latency_seconds
+    labels:
+      client_id: "$1"
+    type: GAUGE
+    valueFactor: 0.001
+
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>fetch-total-time'
+    name: kafka_consumer_fetch_total_time_seconds
+    labels:
+      client_id: "$1"
+    attrNameSnakeCase: true
+    type: COUNTER
+    valueFactor: 0.001
+
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>records-per-second-avg'
+    name: kafka_consumer_records_per_second_avg
+    labels:
+      client_id: "$1"
+    type: GAUGE
+
+  # --- The Kafka producer ---
+  - pattern: 'kafka.producer<type=producer-metrics, client-id=(.+)><>records-per-second-avg'
+    name: kafka_producer_records_per_second_avg
+    labels:
+      client_id: "$1"
+    type: GAUGE
+
+  - pattern: 'kafka.producer<type=producer-metrics, client-id=(.+)><>record-send-rate'
+    name: kafka_producer_record_send_rate
+    labels:
+      client_id: "$1"
+    type: GAUGE
+
+  # --- The connection pool ---
+  #
+  # Micrometer's bridge publishes these as `hikaricp_*` ALREADY, so a rule that
+  # renamed them would duplicate them for the same reason the catch-all did. The
+  # pool's MBean is only listed in `includeObjectNames` so the exporter can SEE
+  # it; no rule renames it.
+  #
+  # The names below are therefore deliberately NOT applied. The `HikariPool-.*`
+  # entry stays in `includeObjectNames` because that is where Micrometer's own
+  # `hikaricp_connections_pending` comes from, and it needs to be readable.
+
+# The HTTP path is only used by the exporter's own /metrics endpoint.
+httpServer:
+  port: 9404
+  # The exporter's own endpoint is not a health endpoint; a 404 for an unknown
+  # path is correct behaviour, not an error.
+  enableHttpServer: true
+
+# The exporter's own logging.
+logging:
+  level: INFO

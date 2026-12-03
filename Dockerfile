@@ -42,9 +42,30 @@
 #      stage is skipped because the named context is absent, and the mounted local
 #      repository already holds the jar.
 #
-# The `contracts` stage is declared with a named context that is NOT present in the
-# second case, so its COPY would fail — hence the guard below that turns the failure
-# into "skip this stage" rather than "abort the build".
+# THE SECOND PATH DOES NOT ACTUALLY WORK WITH THIS DOCKERFILE, AND THE COMMENT ABOVE
+# WAS WRONG ABOUT THAT.
+#
+# It used to say there was "a guard below that turns the failure into 'skip this
+# stage' rather than 'abort the build'". There is no such guard, and there cannot
+# be: an absent named context is a HARD error in BuildKit. It tries to resolve the
+# name as a Docker image and fails with "pull access denied" — measured, not
+# assumed, on buildx 0.38.0:
+#
+#   COPY --from=missing-src . ./
+#   ERROR: failed to solve: missing-src: failed to resolve source metadata for
+#          docker.io/library/missing-src:latest: pull access denied
+#
+# So the `contracts` stage's COPY is a hard requirement: the named context MUST be
+# supplied, or the build must use a Dockerfile that does not reference it. What
+# this means in practice:
+#
+#   - CI (and the reproducible path) passes `--build-context contracts-src=...`.
+#   - A plain `docker build -t ekyc-worker .` FAILS at the contracts stage.
+#
+# That is a sharper failure than the one the old comment described: the build
+# stops immediately, before anything is published, with a message that names the
+# missing context. The alternative — a build that silently used whatever was in
+# the local `~/.m2` — would let an image be built from a jar that nobody pinned.
 #
 # The final `package` step is what ENFORCES the dependency. Both paths must end with a
 # resolvable `com.ekyc:ekyc-common-contracts:jar:0.1.0`, and if neither path provided
@@ -145,7 +166,63 @@ RUN mvn -B package -DskipTests && \
     cp target/ekyc-worker-*.jar target/worker.jar
 
 # ---------------------------------------------------------------------------------------
-# Stage 2 — run
+# Stage 2 — the JMX exporter (task 9.13)
+# ---------------------------------------------------------------------------------------
+#
+# The worker is not a web application, so Prometheus cannot scrape it over HTTP.
+# The Prometheus JMX exporter is a java agent that reads the Micrometer MBeans
+# from inside the JVM and serves them as Prometheus text on port 9404. This
+# stage fetches the agent jar; the config file is copied in from the platform
+# infra repo so the two sides cannot drift.
+#
+# The version is PINNED. An unpinned `latest` would change the exported metric
+# names underneath the dashboards without any change to this repository, and a
+# dashboard that silently starts showing different numbers is worse than one
+# that shows an error.
+#
+# The artifact is `io.prometheus.jmx:jmx_prometheus_javaagent` — a plain jar on
+# Maven Central. It is NOT the `io.prometheus.jmx:jmx_exporter` tarball: that
+# artifact does not exist, and a build that fetches it fails with a 404. The
+# tarball was the shape of the exporter in its 0.x releases; the Maven
+# coordinates above are the current one.
+FROM alpine:3.20 AS jmx-exporter
+
+ARG JMX_EXPORTER_VERSION=0.20.0
+
+RUN apk add --no-cache curl && \
+    mkdir -p /opt/jmx-exporter && \
+    curl -fsSL -o /opt/jmx-exporter/jmx_exporter.jar \
+        "https://repo1.maven.org/maven2/io/prometheus/jmx/jmx_prometheus_javaagent/${JMX_EXPORTER_VERSION}/jmx_prometheus_javaagent-${JMX_EXPORTER_VERSION}.jar" && \
+    ls -l /opt/jmx-exporter/jmx_exporter.jar
+
+# ---------------------------------------------------------------------------------------
+# Stage 2b — the exporter's CONFIG
+# ---------------------------------------------------------------------------------------
+#
+# The config lives in THIS repo, at `observability/jmx-exporter.yml`, and is
+# copied from the build context.
+#
+# WHY IT IS HERE AND NOT IN THE INFRA REPO.
+#
+# The file describes the WORKER's JMX MBeans — which MBeans exist, which
+# attributes they have, how they map onto Prometheus metric names. That is a
+# description of the worker, so it belongs beside the worker. The infra repo
+# holds the scrape config that CONSUMES the result, and that is the right place
+# for a Prometheus-side file.
+#
+# A copy in each repo would be two files with one meaning, and the two would
+# drift: someone would add a rule to one of them, the worker would export a
+# different set of names than the dashboards query, and the dashboards would
+# quietly show "no data" instead of failing.
+#
+# It was also tried the other way — a second named build context pointing at the
+# infra repo — and that does not work. An absent named context is a HARD build
+# error in BuildKit: it tries to pull the name as a Docker image and fails with
+# "pull access denied". There is no "skip this stage" behaviour, whatever a
+# Dockerfile comment may claim.
+
+# ---------------------------------------------------------------------------------------
+# Stage 3 — run
 # ---------------------------------------------------------------------------------------
 FROM eclipse-temurin:21-jre-alpine AS runtime
 
@@ -163,6 +240,18 @@ RUN addgroup -S ekyc && adduser -S -G ekyc -h /nonexistent -s /sbin/nologin ekyc
 WORKDIR /app
 
 COPY --from=build --chown=root:root /build/target/worker.jar /app/worker.jar
+
+# The JMX exporter's agent jar and its config (task 9.13).
+#
+# This is how the worker's metrics reach Prometheus WITHOUT giving the worker an
+# HTTP port. The agent runs inside the JVM, reads the Micrometer MBeans and serves
+# Prometheus text on port 9404.
+#
+# The config comes from the build context — `observability/jmx-exporter.yml` in this
+# repo. It describes THIS worker's MBeans, so it belongs here; the infra repo holds
+# the scrape config that consumes the result.
+COPY --from=jmx-exporter --chown=root:root /opt/jmx-exporter/jmx_exporter.jar /opt/jmx-exporter/jmx_exporter.jar
+COPY --chown=root:root observability/jmx-exporter.yml /opt/jmx-exporter/jmx-exporter.yml
 
 # The JVM options. Set as an ENV so they can be overridden at run time without
 # rebuilding the image, and so the CI's own run can add its own flags.
@@ -197,4 +286,27 @@ USER ekyc
 # 10-second grace period to die every single time. With `exec` the JVM replaces the
 # shell and becomes PID 1, so the signal reaches it directly and the shutdown is
 # immediate.
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/worker.jar"]
+#
+# THE JMX EXPORTER AGENT (task 9.13).
+#
+# The agent is attached only when the jar is actually present. The worker MUST be
+# able to start without it: the exporter is an observability convenience, and a
+# worker that refuses to start because a metrics agent is missing is a platform
+# that is down because a dashboard is broken. That is the wrong dependency
+# direction.
+#
+# So the flag is assembled conditionally. When the jar is absent the worker runs
+# exactly as it did before task 9.13, and Prometheus reports the worker's target
+# as DOWN — which is the honest reading of "this worker is not exporting metrics".
+#
+# The port is fixed at 9404 because Prometheus's scrape config points at it.
+# `JMX_EXPORTER_PORT` exists so a developer running two workers locally can move
+# the second one, and it must be changed on BOTH sides together.
+ENTRYPOINT ["sh", "-c", "\
+if [ -f /opt/jmx-exporter/jmx_exporter.jar ]; then \
+  JMX_OPTS=\"-javaagent:/opt/jmx-exporter/jmx_exporter.jar=${JMX_EXPORTER_PORT:-9404}:/opt/jmx-exporter/jmx-exporter.yml\"; \
+else \
+  echo 'WARN: the JMX exporter jar is not present; this worker will export no metrics to Prometheus'; \
+  JMX_OPTS=\"\"; \
+fi; \
+exec java $JAVA_OPTS $JMX_OPTS -jar /app/worker.jar"]

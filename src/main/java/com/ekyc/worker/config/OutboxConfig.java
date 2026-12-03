@@ -4,6 +4,8 @@ import com.ekyc.worker.common.ConsumerDedupService;
 import com.ekyc.worker.common.OutboxPublishJob;
 import com.ekyc.worker.common.OutboxPoller;
 import com.ekyc.worker.common.OutboxPublisher;
+import com.ekyc.worker.observability.OutboxBacklogSampler;
+import com.ekyc.worker.observability.WorkerMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import javax.sql.DataSource;
@@ -76,8 +78,23 @@ public class OutboxConfig {
     public OutboxPublisher outboxPublisher(
             KafkaTemplate<String, Object> kafkaTemplate,
             @Qualifier("outboxPublisherJdbcTemplate") JdbcTemplate jdbc,
-            ObjectMapper objectMapper) {
-        return new OutboxPublisher(kafkaTemplate, jdbc, objectMapper);
+            ObjectMapper objectMapper,
+            WorkerMetrics metrics) {
+        return new OutboxPublisher(
+                kafkaTemplate, jdbc, objectMapper, OutboxPublisher.DEFAULT_MAX_ATTEMPTS, metrics);
+    }
+
+    /**
+     * The sampler that publishes the outbox's backlog size and age.
+     *
+     * <p>It runs on the PUBLISHER's template — the role with SELECT on the outbox — so it
+     * can read the backlog without being able to change it. A monitoring job that could
+     * write to the table it is monitoring would be a job that could alter the evidence.
+     */
+    @Bean
+    public OutboxBacklogSampler outboxBacklogSampler(
+            @Qualifier("outboxPublisherJdbcTemplate") JdbcTemplate jdbc, WorkerMetrics metrics) {
+        return new OutboxBacklogSampler(jdbc, metrics);
     }
 
     /**

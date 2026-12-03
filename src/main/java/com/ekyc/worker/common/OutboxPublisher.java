@@ -1,8 +1,10 @@
 package com.ekyc.worker.common;
 
+import com.ekyc.worker.observability.WorkerMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.slf4j.Logger;
@@ -80,11 +82,23 @@ public class OutboxPublisher {
     private final int maxAttempts;
 
     /**
+     * The platform's meters. Optional, because this class is constructed directly in
+     * tests with no Spring context — a required dependency here would mean every test
+     * that exercises publishing had to build a MeterRegistry first.
+     *
+     * <p>When it is absent the metrics are simply not recorded. That is the right
+     * behaviour for a test, and it is why the null check is on the METRICS and not on
+     * the publishing: a missing metrics object must never stop an event being
+     * published. Losing an event is worse than losing a number.
+     */
+    private final WorkerMetrics metrics;
+
+    /**
      * Creates a publisher with the default attempt limit.
      */
     public OutboxPublisher(
             KafkaTemplate<String, Object> kafkaTemplate, JdbcTemplate jdbc, ObjectMapper objectMapper) {
-        this(kafkaTemplate, jdbc, objectMapper, DEFAULT_MAX_ATTEMPTS);
+        this(kafkaTemplate, jdbc, objectMapper, DEFAULT_MAX_ATTEMPTS, null);
     }
 
     /**
@@ -100,10 +114,29 @@ public class OutboxPublisher {
             JdbcTemplate jdbc,
             ObjectMapper objectMapper,
             int maxAttempts) {
+        this(kafkaTemplate, jdbc, objectMapper, maxAttempts, null);
+    }
+
+    /**
+     * Creates a publisher that records what it does.
+     *
+     * @param kafkaTemplate the producer to publish through
+     * @param jdbc          the PUBLISHER's template — the role with UPDATE on the outbox
+     * @param objectMapper  used to read the stored envelope back into a message body
+     * @param maxAttempts   how many times a row is attempted before it is given up on
+     * @param metrics       the platform's meters; may be null in tests
+     */
+    public OutboxPublisher(
+            KafkaTemplate<String, Object> kafkaTemplate,
+            JdbcTemplate jdbc,
+            ObjectMapper objectMapper,
+            int maxAttempts,
+            WorkerMetrics metrics) {
         this.kafkaTemplate = kafkaTemplate;
         this.jdbc = jdbc;
         this.objectMapper = objectMapper;
         this.maxAttempts = maxAttempts;
+        this.metrics = metrics;
     }
 
     /**
@@ -150,12 +183,32 @@ public class OutboxPublisher {
             future.get();
 
             jdbc.update(MARK_PUBLISHED_SQL, row.id());
+            recordPublishOutcome(row.topic(), "published");
             log.debug("published outbox row {} to {}", row.id(), row.topic());
             return true;
 
         } catch (Exception e) {
+            recordPublishOutcome(row.topic(), "failed");
             return recordFailure(row, e);
         }
+    }
+
+    /**
+     * Records one publish outcome.
+     *
+     * <p>The metric itself lives in {@link WorkerMetrics}, not here. That class is the
+     * single source of truth for the platform's metric names — the recording rules in
+     * the infra repo are written against them, and the contract test asserts them
+     * there. A metric name created inline here would be a name nothing asserts.
+     *
+     * @param topic   the topic the row was destined for
+     * @param outcome {@code published} or {@code failed}
+     */
+    private void recordPublishOutcome(String topic, String outcome) {
+        if (metrics == null) {
+            return;
+        }
+        metrics.recordOutboxPublish(topic, outcome);
     }
 
     /**

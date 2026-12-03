@@ -7,6 +7,7 @@ import com.ekyc.worker.audit.AuditHashChain;
 import com.ekyc.worker.audit.AuditService;
 import com.ekyc.worker.common.ConsumerDedupService;
 import com.ekyc.worker.common.TenantContext;
+import com.ekyc.worker.observability.WorkerMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zaxxer.hikari.HikariDataSource;
 import java.util.HashMap;
@@ -197,8 +198,9 @@ public class AuditConsumerConfig {
     @Bean
     public AuditEventWriter auditEventWriter(
             @Qualifier("auditConsumerJdbcTemplate") JdbcTemplate jdbc,
-            AuditHashChain auditHashChain) {
-        return new AuditService(jdbc, auditHashChain);
+            AuditHashChain auditHashChain,
+            WorkerMetrics metrics) {
+        return new AuditService(jdbc, auditHashChain, metrics);
     }
 
     /**
