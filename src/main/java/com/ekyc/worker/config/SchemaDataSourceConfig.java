@@ -1,14 +1,23 @@
 package com.ekyc.worker.config;
 
+import com.ekyc.worker.audit.AuditEventWriter;
+import com.ekyc.worker.audit.AuditHashChain;
+import com.ekyc.worker.audit.AuditService;
+import com.ekyc.worker.common.TenantContext;
+import com.ekyc.worker.ocr.OcrCorrectionService;
 import com.zaxxer.hikari.HikariDataSource;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import javax.sql.DataSource;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Builds one {@link DataSource} per schema, each bound to that schema's own Postgres role.
@@ -258,5 +267,143 @@ public class SchemaDataSourceConfig {
     @Bean
     public JdbcTemplate documentServiceJdbcTemplate(DataSource documentServiceDataSource) {
         return new JdbcTemplate(documentServiceDataSource);
+    }
+
+    /**
+     * The OCR CORRECTION SERVICE's DataSource — the role that may UPDATE a reading's
+     * corrected value and INSERT a risk flag.
+     *
+     * <p><strong>ONE POOL, TWO SCHEMAS.</strong> The correction service writes to
+     * {@code ocr.ocr_results}, to {@code ocr.ocr_risk_flags} AND to
+     * {@code audit.audit_events}, and those three writes must commit TOGETHER — a
+     * correction with no audit record is a changed critical identity field with no
+     * account of who changed it, which is the exact state the requirement forbids
+     * ("every correction is AUDITED — who corrected, when, from what, to what").
+     *
+     * <p>A Spring transaction is bound to ONE DataSource instance. So two DataSources
+     * would mean two connections and two commits, and the failure this configuration
+     * exists to prevent would follow. This role therefore holds rights on both
+     * schemas, and one pool serves both — the same shape the audit consumer already
+     * uses for {@code audit} + {@code shared}.
+     *
+     * <p>The search path is pinned to {@code ocr}, but every statement in the OCR
+     * module is schema-qualified anyway. The search path is a convenience, not the
+     * boundary; the boundary is the role's grants.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql},
+     * and its table-level grants are in the worker's
+     * {@code ocr/V1__create_ocr_results.sql} and
+     * {@code ocr/V2__flag_high_risk_corrections.sql}.
+     */
+    @Bean
+    public DataSource ocrServiceDataSource(SchemaDataSourceProperties properties) {
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setPoolName("ekyc-worker-ocr-service-pool");
+        dataSource.setJdbcUrl(properties.getUrl());
+        dataSource.setUsername(properties.getOcrServiceUsername());
+        dataSource.setPassword(properties.getOcrServicePassword());
+        dataSource.setMaximumPoolSize(properties.getMaximumPoolSize());
+        dataSource.setMinimumIdle(properties.getMinimumIdle());
+        dataSource.setConnectionTimeout(properties.getConnectionTimeoutMs());
+        dataSource.setSchema("ocr");
+        return dataSource;
+    }
+
+    /**
+     * The transaction manager over the OCR correction service's DataSource.
+     *
+     * <p><strong>IT MUST BE BUILT OVER THE SAME DataSource INSTANCE THE TEMPLATES
+     * USE.</strong> Spring keys the thread-bound connection by DataSource instance, so
+     * a transaction manager over a different instance would put the correction, the
+     * risk flag and the audit event on three separate connections — with three
+     * separate commits, and three separate rollbacks. The whole point of this
+     * configuration is that they are one.
+     */
+    @Bean
+    public PlatformTransactionManager ocrServiceTransactionManager(
+            @Qualifier("ocrServiceDataSource") DataSource ocrServiceDataSource) {
+        return new DataSourceTransactionManager(ocrServiceDataSource);
+    }
+
+    /**
+     * The OCR correction service's {@link JdbcTemplate}, over the service's DataSource.
+     *
+     * <p>Named distinctly from the per-schema {@code ocrJdbcTemplate} so that no
+     * component can pick up the UPDATE rights by accident — a component that wants to
+     * record a reading asks for {@code ocrJdbcTemplate}, and one that wants to correct
+     * one asks for {@code ocrServiceJdbcTemplate}. The name says which power it is
+     * asking for.
+     */
+    @Bean
+    public JdbcTemplate ocrServiceJdbcTemplate(
+            @Qualifier("ocrServiceDataSource") DataSource ocrServiceDataSource) {
+        return new JdbcTemplate(ocrServiceDataSource);
+    }
+
+    /**
+     * The transaction template the OCR correction service runs its correction in.
+     */
+    @Bean
+    public TransactionTemplate ocrServiceTransactionTemplate(
+            @Qualifier("ocrServiceTransactionManager")
+                    PlatformTransactionManager ocrServiceTransactionManager) {
+        return new TransactionTemplate(ocrServiceTransactionManager);
+    }
+
+    /**
+     * The tenant-context helper the OCR correction service uses.
+     *
+     * <p>Over the correction service's DataSource, so that the {@code set_config} it
+     * runs lands on the transaction's own connection — the one the RLS policy
+     * governs. A helper over a different pool would set the context on a connection
+     * the write does not use, and every statement would be refused by the policy.
+     */
+    @Bean
+    public TenantContext ocrServiceTenantContext(
+            @Qualifier("ocrServiceJdbcTemplate") JdbcTemplate jdbc) {
+        return new TenantContext(jdbc);
+    }
+
+    /**
+     * The OCR correction service's audit writer.
+     *
+     * <p><strong>A SECOND AUDIT WRITER, OVER THE OCR SERVICE'S OWN POOL.</strong> The
+     * audit consumer's writer is over the {@code auditConsumerDataSource}, and using it
+     * here would put the correction's audit event on a DIFFERENT CONNECTION from the
+     * correction itself — with its own commit, and its own rollback. The correction
+     * would commit and the audit event would fail, leaving a changed critical identity
+     * field with no record of who changed it.
+     *
+     * <p>So the correction path has its own writer, over the same pool the correction
+     * runs on. The audit event's SQL is schema-qualified
+     * ({@code INSERT INTO audit.audit_events}), so it works from any pool whose role
+     * holds the grant — and the {@code ekyc_ocr_service} role holds it, by the grant in
+     * {@code ocr/V2__flag_high_risk_corrections.sql}.
+     *
+     * <p>It is a SECOND instance of the same port, not a second implementation. The
+     * {@link AuditHashChain} is shared, so the hash chain is computed identically
+     * whichever writer wrote the row.
+     */
+    @Bean
+    public AuditEventWriter ocrServiceAuditWriter(
+            @Qualifier("ocrServiceJdbcTemplate") JdbcTemplate jdbc,
+            AuditHashChain auditHashChain) {
+        return new AuditService(jdbc, auditHashChain);
+    }
+
+    /**
+     * The OCR correction service.
+     *
+     * <p>Wired with the correction service's own template, tenant context, audit writer
+     * and transaction template — all over ONE pool, so the correction, the risk flag and
+     * the audit event commit together.
+     */
+    @Bean
+    public OcrCorrectionService ocrCorrectionService(
+            @Qualifier("ocrServiceJdbcTemplate") JdbcTemplate jdbc,
+            @Qualifier("ocrServiceTenantContext") TenantContext tenantContext,
+            @Qualifier("ocrServiceAuditWriter") AuditEventWriter auditWriter,
+            @Qualifier("ocrServiceTransactionTemplate") TransactionTemplate transactionTemplate) {
+        return new OcrCorrectionService(jdbc, tenantContext, auditWriter, transactionTemplate);
     }
 }

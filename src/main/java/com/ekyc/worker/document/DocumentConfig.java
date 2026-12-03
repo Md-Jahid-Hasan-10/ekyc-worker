@@ -168,7 +168,7 @@ public class DocumentConfig {
     @Bean
     public DocumentStorageService documentStorageService(
             @Qualifier("documentJdbcTemplate") JdbcTemplate documentJdbc,
-            TenantContext documentTenantContext) {
+            @Qualifier("documentTenantContext") TenantContext documentTenantContext) {
         String choice = properties.getStorage();
         DocumentStorageService storage;
 
@@ -220,6 +220,22 @@ public class DocumentConfig {
     /**
      * The document service.
      *
+     * <p><strong>THE QUALIFIER ON THE AUDIT WRITER IS LOAD-BEARING.</strong> Task 8.12
+     * added a second {@link AuditEventWriter} bean — {@code ocrServiceAuditWriter},
+     * over the OCR correction service's pool. With two beans of the type, an
+     * unqualified injection is ambiguous and the context refuses to start:
+     *
+     * <pre>
+     *   NoUniqueBeanDefinitionException: No qualifying bean of type
+     *   'com.ekyc.worker.audit.AuditEventWriter' available: expected single matching
+     *   bean but found 2: auditEventWriter,ocrServiceAuditWriter
+     * </pre>
+     *
+     * <p>The document service wants the audit consumer's writer — the one over the
+     * audit consumer's pool — because that is the writer whose transaction the
+     * document service's own writes join. The OCR one belongs to a different pool
+     * and a different transaction.
+     *
      * @param encryption    the encryption service
      * @param keyManagement the key management provider
      * @param storage       the storage backend
@@ -232,7 +248,7 @@ public class DocumentConfig {
             DocumentEncryptionService encryption,
             KeyManagementProvider keyManagement,
             DocumentStorageService storage,
-            AuditEventWriter auditWriter,
+            @Qualifier("auditEventWriter") AuditEventWriter auditWriter,
             QualityGate qualityGate) {
         return new DocumentService(encryption, keyManagement, storage, auditWriter, qualityGate);
     }
