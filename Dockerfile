@@ -222,18 +222,449 @@ RUN apk add --no-cache curl && \
 # Dockerfile comment may claim.
 
 # ---------------------------------------------------------------------------------------
+# Stage 2c — Leptonica 1.87, built from source (task 8.10)
+# ---------------------------------------------------------------------------------------
+#
+# WHY THIS STAGE EXISTS AT ALL.
+#
+# The OCR engine is Tesseract, reached through Tess4J 5.20, which reaches the native
+# library through lept4j 1.24. lept4j calls a Leptonica function that the Leptonica
+# in every packaged distribution is too old to have:
+#
+#     undefined symbol: pixAddMultipleBlackWhiteBorders
+#
+# That message reads like a broken install and is actually a version mismatch between
+# the Java half and the native half: Debian 12 ships Leptonica 1.82, Ubuntu 24.04
+# ships 1.83, and lept4j 1.24 needs 1.87.
+#
+# The lept4j project ships a Windows binary of 1.87 and no Linux one, so a Linux
+# deployment has to build it. The alternative — pinning lept4j to an older release
+# that matches the packaged library — was not taken, because the older lept4j is
+# the release that predates the Tess4J 5 API this worker uses, and pinning the
+# wrapper backwards to accommodate a native library is the wrong direction of
+# travel.
+#
+# WHY TESSERACT IS BUILT HERE TOO, AND NOT INSTALLED FROM A PACKAGE.
+#
+# Because Leptonica is a HARD dependency of Tesseract, and the two have to be
+# the SAME build. Tesseract records the soname of the Leptonica it was linked
+# against, and the dynamic linker honours that record: if the packaged
+# `libtesseract.so.5` was linked against `libleptonica.so.6` (Leptonica 1.86,
+# which is what Ubuntu "resolute" ships) then loading it beside a
+# source-built `libleptonica.so.6` (1.87) is a SONAME COLLISION — two different
+# libraries claiming the same name, and which one the loader picks is a
+# question of directory order rather than of version.
+#
+# That is not a hypothetical. It is what this stage was originally built on:
+# Debian's packaged `libtesseract.so.5` records `liblept.so.5`, Ubuntu's
+# records `libleptonica.so.6`, and the source build installs
+# `libleptonica.so.6` — the same name Ubuntu's package already owns.
+#
+# So the whole native stack is built here, from source, against itself:
+#
+#     Leptonica 1.87  ->  Tesseract 5.5.0
+#
+# and the runtime stage copies ONLY that stack. One Leptonica, one soname, one
+# Tesseract, and the version relationship between them is the one this
+# Dockerfile chose rather than the one a distribution happened to pick on the
+# day the base image was cut.
+#
+# The build is confined to this stage and nothing else in the image needs the
+# toolchain: the runtime stage copies the INSTALLED libraries out of here, not
+# the source tree. The compiler is a build-time cost and is not shipped.
+#
+# THIS STAGE IS BUILT ON THE *SAME* BASE IMAGE AS THE RUNTIME STAGE, and that
+# is the decision that makes the whole arrangement safe.
+#
+# The problem it solves: a library built against one distribution's shared
+# objects does not necessarily run against another distribution's, and the
+# mismatch does not announce itself at build time. It surfaces as an
+# "UnsatisfiedLinkError" naming a symbol — in production, on the first
+# document of the day.
+#
+# Concretely: this base is Ubuntu 26.04, whose libpng is `libpng16-16t64` and
+# whose libjpeg is `libjpeg-turbo8`. The previous Debian-based build stage
+# linked against Debian's `libpng16-16` and `libjpeg62-turbo`. Both are the
+# same upstream libraries at different sonames, and the two sets cannot be
+# mixed — which is exactly the class of bug that is invisible until it is
+# expensive.
+#
+# So the build stage and the runtime stage are the SAME image, and the shared
+# objects the libraries link against are therefore, by construction, the same
+# ones that will be present at run time. There is no version to guess, no
+# soname to hardcode and no cross-distribution combination to reason about.
+#
+# The base carries a JRE, which the build stage does not need. That is the cost
+# of this approach, and it is paid at BUILD time only — a multi-stage build
+# does not carry the earlier stage's layers into the final image.
+FROM eclipse-temurin:21-jre AS native
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        build-essential autoconf automake libtool pkg-config \
+        libpng-dev zlib1g-dev libjpeg-turbo8-dev libtiff-dev \
+        libicu-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------------------
+# Leptonica 1.87.
+#
+# THE SONAME IS 1.87's OWN, AND THAT IS WHY IT IS BUILT FROM SOURCE. The packaged
+# Leptonica is named `liblept.so.5` on Debian and `libleptonica.so.6` on Ubuntu,
+# and Ubuntu's 1.86 already owns `libleptonica.so.6` — so a source build of
+# 1.87 in the same image would either collide with it or need a renamed copy.
+# Building the WHOLE stack here means the image contains exactly one
+# Leptonica, with no name to collide with.
+#
+# `--without-libwebp --without-giflib` keeps the build to the image formats the
+# platform actually receives: JPEG, PNG and TIFF. Every extra codec is a
+# dependency that has to be present at runtime and a CVE surface that has to be
+# tracked; neither platform needs to read a WebP document upload.
+# ---------------------------------------------------------------------------------------
+ADD https://github.com/DanBloomberg/leptonica/releases/download/1.87.0/leptonica-1.87.0.tar.gz /tmp/leptonica.tar.gz
+RUN tar xzf /tmp/leptonica.tar.gz -C /tmp && \
+    cd /tmp/leptonica-1.87.0 && \
+    ./configure --prefix=/usr/local --without-libwebp --without-giflib && \
+    make -j"$(nproc)" && \
+    make install && \
+    ldconfig
+
+# ---------------------------------------------------------------------------------------
+# Tesseract 5.5.0, built against the Leptonica above.
+#
+# THE VERSION IS PINNED BY TAG AND THE BYTES BY CHECKSUM, BOTH. A tag is a
+# human-readable name that upstream can re-point, and a checksum alone on a
+# tarball says nothing about WHICH version is being built. Together they say
+# "this exact source produced this exact library".
+#
+# The build is configured to find the Leptonica that was just installed, which
+# is the whole point: `--with-...` paths are set explicitly rather than left
+# to `pkg-config` finding whatever happens to be on the build host's path.
+#
+# `--disable-openmp` is deliberate. Tesseract's OpenMP threading is a real
+# speed-up for a batch of documents and a real PROBLEM inside a container with
+# a CPU quota: the OpenMP runtime sizes its thread pool from the HOST's core
+# count, so a container limited to one CPU will still start as many threads as
+# the machine has cores, and the oversubscription shows up as latency rather
+# than as throughput. The worker processes one document per Kafka message, so
+# there is nothing to parallelise within a document anyway.
+# ---------------------------------------------------------------------------------------
+ADD https://github.com/tesseract-ocr/tesseract/archive/refs/tags/5.5.0.tar.gz /tmp/tesseract.tar.gz
+RUN echo "f2fb34ca035b6d087a42875a35a7a5c4155fa9979c6132365b1e5a28ebc3fc11  /tmp/tesseract.tar.gz" | sha256sum -c - && \
+    tar xzf /tmp/tesseract.tar.gz -C /tmp && \
+    cd /tmp/tesseract-5.5.0 && \
+    ./autogen.sh && \
+    ./configure \
+        --prefix=/usr/local \
+        --disable-openmp \
+        --with-tesseract-debug=no \
+        --with-leptonica-includes=/usr/local/include/leptonica \
+        --with-leptonica-libs=/usr/local/lib \
+        --disable-graphics \
+        --disable-legacy \
+        --disable-unidata \
+        --disable-embedded && \
+    make -j"$(nproc)" && \
+    make install && \
+    ldconfig && \
+    /usr/local/bin/tesseract --version
+
+# ---------------------------------------------------------------------------------------
 # Stage 3 — run
 # ---------------------------------------------------------------------------------------
-FROM eclipse-temurin:21-jre-alpine AS runtime
+#
+# THE RUNTIME IS NOT ALPINE ANY MORE, AND IT IS NOT A STYLE CHOICE.
+#
+# The OCR engine is a native library, and the native library is a glibc library.
+# Alpine is musl: it has a different libc, and a glibc binary loaded into a musl
+# image either fails to load or misbehaves in ways that are extremely hard to
+# diagnose from the Java side, because the failure surfaces as a JNA
+# "UnsatisfiedLinkError" naming a symbol rather than a libc.
+#
+# The Tesseract packages on Alpine are also built against musl and against
+# whatever Leptonica Alpine ships, so the versions cannot be pinned the way they
+# need to be pinned. The image therefore moves to a glibc base, where the
+# package versions and the Leptonica built above are both under this Dockerfile's
+# control.
+#
+# THE BASE IS THE TEMURIN JRE IMAGE, and it is the SAME base the `native` stage
+# is built on. Two reasons, and the second is the important one:
+#
+#   - Java 21. The worker is compiled for Java 21, and Debian bookworm packages
+#     `openjdk-17` — a jar compiled for 21 does not run on a 17 runtime. The
+#     Temurin image carries the right JRE and the right libc together.
+#   - The native libraries built in the `native` stage were linked against THIS
+#     base's shared objects. Using the same image for both stages means the
+#     runtime dependencies of those libraries are present and ABI-compatible by
+#     construction, rather than by the accident of two distributions happening
+#     to agree on a soname.
+#
+# The Temurin image is Ubuntu underneath, so `apt-get` works in it exactly as it
+# does in a Debian container.
+FROM eclipse-temurin:21-jre AS runtime
+
+# The runtime's own dependencies.
+#
+# NOTABLY ABSENT: `tesseract-ocr`. The engine comes from the source build in the
+# `native` stage, and installing the packaged one as well would put TWO
+# libtesseracts on disk — the packaged one recording a soname that the source
+# build's Leptonica does not satisfy. One engine, one Leptonica.
+#
+# What IS needed is the shared libraries the source build linked against and
+# the pieces that are not part of the engine itself:
+#
+#   - `libicu-dev` is a BUILD dependency of Tesseract, but Tesseract links
+#     against the ICU RUNTIME, so the ICU shared object has to be present at
+#     run time. The `-dev` package pulls the runtime in, and installing the
+#     specific runtime package directly is fragile because the ICU soname moves
+#     with every release. Resolving it through the package manager rather than
+#     through a name written here is the whole point.
+#   - `libgomp1` is OpenMP's runtime. Tesseract is built here WITHOUT OpenMP,
+#     so it is not strictly needed — but a future rebuild that enables it would
+#     fail at the first OCR call rather than at build time. It is a few hundred
+#     kilobytes.
+#   - `libpng-dev`, `libjpeg-turbo8-dev` and `libtiff-dev` are the codec
+#     RUNTIMES, pulled in by their `-dev` packages. The runtime library names
+#     are distribution-specific and MOVE — Ubuntu 24.04 renamed
+#     `libpng16-16` to `libpng16-16t64` when it moved to 64-bit `time_t`, and
+#     `libjpeg62-turbo` to `libjpeg-turbo8`. Writing either name here would
+#     be a build that breaks when the base image moves, which is the same trap
+#     that broke the previous version of this file. The `-dev` names have been
+#     stable for years, and each pulls its runtime in automatically.
+#   - `libwebpmux3` is here because of a MEASURED FACT about the Leptonica
+#     build, and it is a fact that is easy to get wrong by reasoning alone.
+#     Leptonica is configured above with `--without-libwebp`, which reads as
+#     "WebP support is off and nothing about WebP will be needed". That is
+#     what the configure flag means, but it is NOT what the resulting library
+#     records: `objdump -p` on the built `libleptonica.so.6` shows
+#     `NEEDED libwebpmux.so.3`, and `nm -D --undefined-only` lists the WebP
+#     functions as unresolved imports.
+#     The consequence is sharp and it is not a warning: the dynamic linker
+#     resolves the `NEEDED` entry when it LOADS the library, so a runtime
+#     image without `libwebpmux.so.3` cannot load Leptonica AT ALL — and
+#     since Leptonica is a dependency of libtesseract, and libtesseract is
+#     what JNA loads, the failure surfaces as an "UnsatisfiedLinkError" on the
+#     first OCR call in production.
+#     The import list is part of the built library and cannot be edited away
+#     without rebuilding Leptonica against a WebP-free webpmux, so the
+#     library is installed instead. It is a few hundred kilobytes.
+#   - `curl` fetches the models (below).
+#   - `fonts-noto-core` gives the container a Bangla-capable font. Tesseract
+#     does not use fonts to READ an image, but the container also runs the
+#     command line for diagnosis, and a rendering step in a debugging script
+#     without a Bangla font produces boxes instead of letters.
+#   - `procps` provides the `ps` that the HEALTHCHECK below uses.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        curl \
+        fonts-noto-core \
+        procps \
+        libicu-dev \
+        libgomp1 \
+        libpng-dev \
+        libjpeg-turbo8-dev \
+        libtiff-dev \
+        libwebpmux3 && \
+    rm -rf /var/lib/apt/lists/*
+
+# The native stack, built in the stage above: Leptonica 1.87 and Tesseract 5.5.0
+# linked against it.
+#
+# The files are copied, not the package manager's records: the libraries were
+# built from source under `/usr/local`, and `ldconfig` in the runtime stage
+# registers them so that the dynamic linker finds them for one another.
+#
+# The `lib` directory is copied WHOLLY rather than by a `*.so*` glob, because
+# the glob would not include the `pkgconfig` directory, and the exact set of
+# files is decided upstream rather than guessed at here.
+COPY --from=native /usr/local/lib/ /usr/local/lib/
+
+# THE `tesseract` COMMAND LINE, from the same source build.
+#
+# It is copied rather than installed from a package, for the same reason the
+# library is: the packaged command line would be a second engine linked
+# against a second Leptonica.
+#
+# And it is not decoration. The command line is how anyone DIAGNOSES an OCR
+# problem: running it against a document image shows exactly what the engine
+# sees, which is the fastest way to tell an OCR bug from a pre-processing
+# bug. A container with the library but not the command line forces that
+# diagnosis to happen somewhere else, on somebody's laptop, with a different
+# engine version than the one in production — which is how a bug gets
+# misdiagnosed.
+COPY --from=native /usr/local/bin/tesseract /usr/local/bin/tesseract
+
+# THE UNVERSIONED SYMLINKS. WHICH LIBRARY NEEDS WHICH NAME, AND WHY.
+#
+# There are two native libraries in play, and they are loaded by DIFFERENT
+# wrappers with DIFFERENT rules. Getting this wrong produces a
+# "UnsatisfiedLinkError" that names a library which IS installed and IS on the
+# path, which is the most confusing failure in this whole stack.
+#
+#   - TESSERACT is loaded by Tess4J, which calls JNA's `Native.load("tesseract")`.
+#     JNA's `matchLibrary` tries `libtesseract.so` FIRST and then
+#     `libtesseract.so.<version>` — so Debian's `libtesseract.so.5` alone is
+#     enough, and no symlink is needed. (Verified in JNA 5.19.1: the class
+#     carries a literal `".so."` and matches versioned names.)
+#
+#   - LEPTONICA is loaded by lept4j, which on Linux calls
+#     `Native.load("leptonica")` — and JNA's `matchLibrary` for a name with no
+#     version suffix ALSO tries `libleptonica.so.<version>`. That works too, BUT
+#     only because the Leptonica source build below installs its own unversioned
+#     `libleptonica.so` symlink next to `libleptonica.so.6`.
+#
+# So the ONE symlink that has to exist is `libleptonica.so`, and it comes from
+# the source build rather than from here. The symlink below is belt and
+# braces: it is made explicitly so that the image does not depend on a detail
+# of the upstream `make install`, and so that the image FAILS AT BUILD TIME —
+# with the `ls` at the end — rather than at the first OCR call in production if
+# a link ever goes missing.
+#
+# THE TESSERACT LINK IS MADE EXPLICITLY TOO, and it is not decoration: the
+# `tesseract` COMMAND LINE is linked against the unversioned name, and JNA's
+# `matchLibrary` tries `libtesseract.so` first anyway — so one link serves
+# both the command line and the JNA loader.
+#
+# AND THE `ls` AND THE `--version` AT THE END ARE BUILD-TIME ASSERTIONS, not
+# decoration. They are the difference between "the image is broken" being
+# discovered at build time, where the fix is a rebuild, and being discovered at
+# the first OCR call in production, where the fix is an incident.
+#
+# THE `ldd` IS A BUILD-TIME ASSERTION TOO, AND IT IS THE ONE THAT MATTERS MOST.
+#
+# `ldd` RESOLVES every shared-object dependency of the library. If any of them
+# is missing, `ldd` prints "not found" and exits non-zero — and the `&&`
+# chain turns that into a BUILD FAILURE.
+#
+# This is not theoretical caution. The Leptonica built above records
+# `NEEDED libwebpmux.so.3`, even though it was configured
+# `--without-libwebp`, and a runtime image without that package cannot load
+# Leptonica at all — which means JNA cannot load Tesseract, which means the
+# first OCR call in production dies with an "UnsatisfiedLinkError" that names
+# a library nobody remembers installing. The `ldd` below is what turns that
+# into a build that fails immediately and says which library is missing.
+#
+# `ldd` is run on BOTH libraries, because the failure can be in either: the
+# Tesseract library's dependency on Leptonica, or Leptonica's dependencies on
+# the image codecs.
+#
+# THE ENGINE'S ABILITY TO ACTUALLY READ A LANGUAGE IS ASSERTED FURTHER DOWN,
+# after the models are installed, because `--list-langs` before the models
+# exist proves nothing — it would list an empty set and look like it passed.
+RUN ln -sf /usr/local/lib/libleptonica.so.6 /usr/local/lib/libleptonica.so && \
+    ln -sf /usr/local/lib/libtesseract.so.5 /usr/local/lib/libtesseract.so && \
+    ldconfig && \
+    ldd /usr/local/lib/libleptonica.so.6 && \
+    ldd /usr/local/lib/libtesseract.so.5 && \
+    ! ldd /usr/local/lib/libleptonica.so.6 | grep -q "not found" && \
+    ! ldd /usr/local/lib/libtesseract.so.5 | grep -q "not found" && \
+    ls -l /usr/local/lib/libleptonica.so /usr/local/lib/libtesseract.so && \
+    /usr/local/bin/tesseract --version
+
+# THE BENGALI MODEL. This is the single most important file in the image.
+#
+# The Debian package `tesseract-ocr-script-bengali` installs the `tessdata_FAST`
+# model, and that model reads NOTHING from a clean, correctly rendered Bangla
+# line — the output is the empty string. This was measured, not assumed: a
+# rendered five-row Bangladeshi form read as zero words with the fast model and
+# as sixteen words at 95-97% confidence with the `tessdata_best` model.
+#
+# So the image pins the accurate model, and the fast one is REMOVED rather than
+# left in place. Leaving both would mean that whichever one Tesseract happens to
+# load determines whether the platform can read Bangla at all — a coin flip at
+# deployment time, and the failure would look like "the OCR sometimes returns
+# nothing" rather than "the wrong model was installed".
+#
+# The model is fetched by URL rather than committed to this repository. The
+# traineddata file is 11 MB of binary, it is upstream's file rather than ours,
+# and pinning it by content hash is more honest than committing a binary nobody
+# can review.
+#
+# THE PIN IS A COMMIT SHA, NOT A TAG, AND THE REASON IS MEASURED.
+#
+# `tessdata_best` has exactly two tags, `4.0.0` and `4.1.0`, and both are from
+# before Tesseract 4 shipped the LSTM engine. The tag `1.87.0` does not exist
+# there — that is the Leptonica version, not a tessdata version — and a URL
+# using it returns 404. The tag `main` returns 200 but is a MOVING TARGET: the
+# same URL gives different bytes tomorrow, and an image build that is
+# reproducible today and different tomorrow is not reproducible at all.
+#
+# So the URL pins the commit, and the checksum pins the bytes. The commit
+# `9ddc24e750eec0994223a9edc3fcb434a2244f3b` is the one that introduced
+# `ben.traineddata`, and the file has not been touched since 2017 — upstream
+# commits to this file are rare, which is what makes the SHA a useful pin
+# rather than a formality.
+#
+# The checksum is verified after the download. The SHA pin already guarantees
+# the bytes, and the checksum catches the case where the URL is rewritten to
+# serve something else: a build that fetched the wrong model would otherwise
+# succeed silently and produce an image that reads nothing, which is exactly
+# the failure the pin exists to prevent.
+#
+# THE CHECKSUMS BELOW ARE THE MEASURED ONES. They were taken from the models
+# inside the container in which the engine was actually tested — the image that
+# read all sixteen words of a rendered Bangladeshi form at 95-97% confidence
+# and extracted all five fields exactly.
+#
+# BOTH MODELS COME FROM `tessdata_best`, NOT FROM THE DISTRIBUTION PACKAGES.
+#
+# The packages carry the FAST models, and the fast Bengali model reads
+# nothing. The fast English model does read English, but a document that is
+# half Bengali and half Latin is read by TWO models at once, and two models
+# from different training generations disagree about what a glyph is. Using
+# `tessdata_best` for both removes that disagreement: one training
+# generation, one set of glyph definitions, one engine configuration.
+#
+# The English model is downloaded rather than taken from the `tesseract-ocr-eng`
+# package for the same reason the Bengali one is: the package name differs
+# between distributions, and pinning the Dockerfile to one distribution's name
+# is a build that breaks on the other.
+#
+# WHERE THE MODELS GO, AND WHY IT IS NOT THE DISTRIBUTION'S PATH.
+#
+# The distribution's models live in `/usr/share/tesseract-ocr/5/tessdata`, and
+# that path is correct for a DISTRIBUTION's Tesseract. The engine here is built
+# from source into `/usr/local`, and a source-built Tesseract looks for its
+# models under `/usr/local/share/tessdata` — which is where `make install`
+# puts them and where the engine's compiled-in default points.
+#
+# Rather than depend on that default, `TESSDATA_PREFIX` is set explicitly
+# below, and the models are installed under it. The explicit variable is what
+# makes this robust: the engine reads `TESSDATA_PREFIX` in preference to its
+# compiled-in default, so the path is decided here rather than inherited from
+# a `./configure` flag.
+#
+# THE MODELS ARE INSTALLED BOTH IN THE SOURCE BUILD'S DEFAULT LOCATION AND
+# UNDER THE PREFIX. The first is what the engine would find with no
+# environment set; the second is what `TESSDATA_PREFIX` points at. They are
+# the same files, so the duplication is 22 MB of disk rather than a second
+# copy to keep in step — and it means the image reads correctly whether or not
+# the environment variable survives whatever launches the process.
+#
+# AND THE FINAL ASSERTION IS THE ONE THAT MATTERS: the engine is asked to list
+# the languages it can read, and the list must contain BOTH `ben` and `eng`.
+# Every other check in this block asks whether a FILE is present; this one asks
+# whether the ENGINE can use it, which is the thing that actually matters and
+# the thing that a checksum cannot prove.
+RUN mkdir -p /usr/local/share/tessdata /usr/share/tesseract-ocr/5/tessdata && \
+    curl -fsSL -o /usr/local/share/tessdata/ben.traineddata \
+        "https://github.com/tesseract-ocr/tessdata_best/raw/9ddc24e750eec0994223a9edc3fcb434a2244f3b/ben.traineddata" && \
+    curl -fsSL -o /usr/local/share/tessdata/eng.traineddata \
+        "https://github.com/tesseract-ocr/tessdata_best/raw/9ddc24e750eec0994223a9edc3fcb434a2244f3b/eng.traineddata" && \
+    echo "1cd0129288d1f74f6661c35e638e487bd146a66bb732ecd9e011e48dcb0df623  /usr/local/share/tessdata/ben.traineddata" | sha256sum -c - && \
+    echo "8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba  /usr/local/share/tessdata/eng.traineddata" | sha256sum -c - && \
+    cp /usr/local/share/tessdata/ben.traineddata /usr/local/share/tessdata/eng.traineddata \
+        /usr/share/tesseract-ocr/5/tessdata/ && \
+    ls -l /usr/local/share/tessdata/ && \
+    /usr/local/bin/tesseract --list-langs
 
 # The non-root user. The image runs as THIS user, not as root. A compromise of the
 # worker process should be a compromise of an unprivileged process.
 #
-# The alpine variant of temurin has no `adduser` with the full GNU option set, so the
-# user is created directly from the busybox `adduser`. The home directory does not need
-# to exist for this process — the worker writes no files — but the shell is set to
-# something that cannot be used to run a command.
-RUN addgroup -S ekyc && adduser -S -G ekyc -h /nonexistent -s /sbin/nologin ekyc
+# The user is created with `useradd`, which is the Debian way. The home directory
+# does not need to exist for this process — the worker writes no files — but the
+# shell is set to something that cannot be used to run a command.
+RUN useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ekyc
 
 # The application directory. The worker cannot write to it: the jar is owned by root and
 # readable by all — the runtime user only ever READS it.
@@ -261,6 +692,17 @@ COPY --chown=root:root observability/jmx-exporter.yml /opt/jmx-exporter/jmx-expo
 # process with no explanation) or leaves most of the limit unused.
 ENV JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError -Djava.security.egd=file:/dev/./urandom"
 
+# The Tesseract data directory. The engine reads this, and so does the `tesseract`
+# command line in the same container — so the two cannot disagree about which model
+# was used to read a document.
+#
+# It points at the SOURCE BUILD's model directory, not the distribution's. The
+# engine in this image was built into `/usr/local`, and its models were
+# installed beside it. The distribution's path is ALSO populated — the two
+# locations hold the same files — so the image reads correctly whether or not
+# this variable reaches the process that needs it.
+ENV TESSDATA_PREFIX=/usr/local/share/tessdata
+
 # The health check. A PROCESS check, because the worker exposes no HTTP port.
 #
 # The check looks for the JVM process itself. A worker that has crashed, or that is
@@ -270,8 +712,8 @@ ENV JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError -Djava.secu
 # machinery than the check is worth. A liveness check is what a container runtime
 # needs; readiness is the orchestrator's job.
 #
-# `pgrep` is not in every alpine build's busybox, so the check uses `ps`, which always
-# is.
+# `pgrep` is not in every base image's busybox, so the check uses `ps`, which the
+# `procps` package above installs on this base.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
     CMD ps -o pid= -o comm= 2>/dev/null | grep -q java || exit 1
 

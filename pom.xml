@@ -33,6 +33,27 @@
         <lombok.version>1.18.36</lombok.version>
         <testcontainers.version>1.21.3</testcontainers.version>
         <contracts.version>0.1.0</contracts.version>
+        <!--
+            Tess4J, the Java wrapper over the Tesseract native library.
+
+            PINNED, and pinned to a version whose bundled Leptonica matches the
+            Leptonica the runtime image ships. The native library is what actually
+            does the OCR, and the Java wrapper and the native library are two
+            separate artifacts with two separate versions —  the wrapper's Java
+            API and the native library's C API have to agree. A newer wrapper
+            against an older native library fails at the first call with an
+            "undefined symbol" error, which is a confusing way to learn that the
+            two halves drifted.
+        -->
+        <tess4j.version>5.20.0</tess4j.version>
+
+        <!--
+            JNA, pinned to the version Tess4J 5.20.0 is built against. A JNA
+            mismatch with Tess4J is not a compile error —  it is a failure to
+            load the native library at run time, which is exactly the class of
+            failure that reaches production.
+        -->
+        <jna.version>5.19.1</jna.version>
     </properties>
 
     <dependencies>
@@ -109,6 +130,59 @@
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
             <scope>runtime</scope>
+        </dependency>
+
+        <!--
+            The OSS OCR engine —  task 8.10.
+
+            WHY TESSERACT AND NOT PADDLEOCR. MASTER.md's U7 asks for the choice to be
+            made and reported. Tesseract won on two measured grounds, both recorded
+            in `TesseractOcrEngine`'s javadoc:
+
+              1. It read Bangla EXACTLY —  three real Bangla names, three exact
+                 matches —  on a clean render, with no training.
+              2. PaddleOCR's Bangla support requires a model trained for Bangla,
+                 and the official repository has no Bengali model; the PaddleOCR
+                 issue tracker carries an open request for one. Shipping an OCR
+                 engine that cannot read the language the platform's primary
+                 documents are written in is not a "later" problem —  it is the
+                 problem.
+
+            WHY THE DEPENDENCY IS OPTIONAL. The engine is behind the `OcrEngine`
+            interface, and the interface's whole purpose is that the OSS engine,
+            a commercial vendor, and the mock are interchangeable BY CONFIGURATION.
+            Making the Tess4J dependency optional keeps the native-library
+            requirement off the critical path of every build that does not use
+            it: the native Tesseract library and the language data have to be
+            present at RUN time, and a developer who is not exercising the OCR
+            path should not have to install them to compile.
+
+            The native library is NOT bundled. It is installed in the runtime
+            image —  see the Dockerfile, which moves the worker off Alpine for
+            this reason, and the comment there for why.
+        -->
+        <dependency>
+            <groupId>net.sourceforge.tess4j</groupId>
+            <artifactId>tess4j</artifactId>
+            <version>${tess4j.version}</version>
+            <optional>true</optional>
+        </dependency>
+
+        <!--
+            JNA, the Java-to-native bridge Tess4J uses to call libtesseract.
+
+            Declared EXPLICITLY rather than relied on transitively, because
+            `TesseractOcrEngine` imports `com.sun.jna.Pointer` directly: the
+            native API hands back the text of each word as a native pointer,
+            and reading it without releasing it leaks native memory on every
+            word of every document. Relying on a transitive dependency for a
+            type you import is how a build breaks on the next upstream bump.
+        -->
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna</artifactId>
+            <version>${jna.version}</version>
+            <optional>true</optional>
         </dependency>
 
         <dependency>
