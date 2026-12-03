@@ -54,6 +54,28 @@
             failure that reaches production.
         -->
         <jna.version>5.19.1</jna.version>
+
+        <!--
+            Apache Commons Text, for the Jaro-Winkler similarity the name matcher
+            scores with.
+
+            The FIRST implementation of this metric in this class was hand-rolled,
+            and it was WRONG in a way that mattered: it counted transpositions
+            with INTEGER division (`transpositions /= 2`), so a pair with an odd
+            number of transpositions lost HALF the penalty it should have. For
+            `rafiq` vs `rahiman` the hand-rolled metric scored 0.741 where the
+            standard scores 0.676 — the error pushed unrelated names UP, towards
+            the match threshold, which is the direction that lets a transcription
+            error through. The standard counts transpositions as a FRACTION
+            (half the number of mismatched matched characters, per Winkler 1990),
+            which is what Commons Text does.
+
+            So this is not "a dependency to avoid writing it myself" — it is a
+            dependency because the version written by hand was measurably wrong
+            and the upstream one is not. The scores the class's javadoc quotes are
+            the Commons Text scores, and a test asserts them.
+        -->
+        <commons-text.version>1.12.0</commons-text.version>
     </properties>
 
     <dependencies>
@@ -189,6 +211,18 @@
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
             <optional>true</optional>
+        </dependency>
+
+        <!--
+            Apache Commons Text, for the Jaro-Winkler similarity. See the property
+            comment above for why this is a dependency rather than a hand-rolled
+            loop — the hand-rolled one counted transpositions with integer
+            division and inflated the score for names that are NOT the same.
+        -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-text</artifactId>
+            <version>${commons-text.version}</version>
         </dependency>
 
         <!--
