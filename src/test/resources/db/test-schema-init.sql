@@ -136,6 +136,29 @@ CREATE ROLE ekyc_ocr_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
 CREATE SCHEMA ocr AUTHORIZATION ekyc_ocr_app;
 GRANT USAGE ON SCHEMA ocr TO ekyc_ocr_app;
 
+-- The OCR module's writer (worker task 8.12). Recording what the engine READ is
+-- an INSERT and belongs to ekyc_ocr_app; recording what the CUSTOMER claimed it
+-- should be is an UPDATE of a critical identity field, and it is a different
+-- power — see the role's full explanation in the platform's 02-worker-roles.sql.
+--
+-- The table-level grant is in the worker's ocr/V1__create_ocr_results.sql,
+-- because a GRANT on a table that does not exist yet fails, and this script
+-- runs BEFORE Flyway creates the table.
+CREATE ROLE ekyc_ocr_service LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA ocr TO ekyc_ocr_service;
+
+-- The OCR SERVICE role also needs USAGE on the AUDIT schema, because the
+-- correction and its audit event must commit in ONE transaction. Two
+-- DataSources would mean two connections and two commits — Spring binds a
+-- transaction's connection by DataSource INSTANCE — and a correction that
+-- committed without its audit event would leave a changed critical identity
+-- field with no record of who changed it.
+--
+-- The GRANT cannot be here: the audit schema does not exist yet at this point
+-- in the script, and a GRANT on a schema that does not exist fails. It is
+-- below, immediately after the audit schema is created.
+
 CREATE ROLE ekyc_face_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA face AUTHORIZATION ekyc_face_app;
@@ -165,6 +188,25 @@ CREATE ROLE ekyc_audit_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATED
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA audit AUTHORIZATION ekyc_audit_app;
 GRANT USAGE ON SCHEMA audit TO ekyc_audit_app;
+
+-- The OCR CORRECTION SERVICE's right on the audit schema (worker task 8.12).
+--
+-- The correction path writes to ocr.ocr_results, to ocr.ocr_risk_flags AND to
+-- audit.audit_events, and those three writes must commit TOGETHER. Two
+-- DataSources would mean two connections and two commits, because Spring binds
+-- a transaction's connection by DataSource INSTANCE — and a correction that
+-- committed without its audit event would leave a changed critical identity
+-- field with no record of who changed it, which is the exact state the
+-- requirement forbids ("every correction is AUDITED — who corrected, when, from
+-- what, to what").
+--
+-- So the correction service uses ONE pool whose role holds rights on both
+-- schemas, exactly as the audit consumer already does for audit + shared.
+--
+-- The table-level grant (INSERT on audit.audit_events, and no DELETE) is in the
+-- worker's ocr/V2__flag_high_risk_corrections.sql, because a GRANT on a table
+-- that does not exist yet fails and this script runs BEFORE Flyway creates it.
+GRANT USAGE ON SCHEMA audit TO ekyc_ocr_service;
 
 CREATE ROLE ekyc_branch_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;

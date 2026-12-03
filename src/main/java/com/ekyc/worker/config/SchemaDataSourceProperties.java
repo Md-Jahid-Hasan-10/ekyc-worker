@@ -209,6 +209,38 @@ public class SchemaDataSourceProperties {
      */
     private String documentServicePassword = "ekyc_local_dev";
 
+    /**
+     * The username of the OCR SERVICE role — the one that may record corrections.
+     *
+     * <p><strong>WHY THE CORRECTION SERVICE NEEDS ITS OWN ROLE, AND WHY IT NEEDS
+     * RIGHTS ON TWO SCHEMAS.</strong> Recording a reading and recording a
+     * CORRECTION are different powers. A role that can do both could write a
+     * reading that looks like it came from the engine and then correct it,
+     * producing a "the customer changed their name" flag against a document the
+     * customer never saw.
+     *
+     * <p>So the readings go in through {@code ekyc_ocr_app} and the corrections
+     * through {@code ekyc_ocr_service}. The correction role additionally needs
+     * INSERT on {@code audit.audit_events}, because the correction and its audit
+     * event must commit in ONE transaction — and two DataSources would mean two
+     * connections and two commits, because Spring binds a transaction's
+     * connection by DataSource INSTANCE. This is the same constraint the audit
+     * consumer already lives with for {@code audit} + {@code shared}.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql};
+     * its table-level grants are in the worker's
+     * {@code ocr/V1__create_ocr_results.sql} and
+     * {@code ocr/V2__flag_high_risk_corrections.sql}.
+     */
+    private String ocrServiceUsername = "ekyc_ocr_service";
+
+    /**
+     * The password of the OCR service's role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String ocrServicePassword = "ekyc_local_dev";
+
     public String getUrl() {
         return url;
     }
@@ -335,6 +367,42 @@ public class SchemaDataSourceProperties {
 
     public void setDocumentServicePassword(String documentServicePassword) {
         this.documentServicePassword = documentServicePassword;
+    }
+
+    /**
+     * Returns the OCR service role's username — the one that may record corrections.
+     *
+     * @return the username
+     */
+    public String getOcrServiceUsername() {
+        return ocrServiceUsername;
+    }
+
+    /**
+     * Sets the OCR service role's username.
+     *
+     * @param ocrServiceUsername the username
+     */
+    public void setOcrServiceUsername(String ocrServiceUsername) {
+        this.ocrServiceUsername = ocrServiceUsername;
+    }
+
+    /**
+     * Returns the OCR service role's password.
+     *
+     * @return the password
+     */
+    public String getOcrServicePassword() {
+        return ocrServicePassword;
+    }
+
+    /**
+     * Sets the OCR service role's password.
+     *
+     * @param ocrServicePassword the password
+     */
+    public void setOcrServicePassword(String ocrServicePassword) {
+        this.ocrServicePassword = ocrServicePassword;
     }
 
     /**

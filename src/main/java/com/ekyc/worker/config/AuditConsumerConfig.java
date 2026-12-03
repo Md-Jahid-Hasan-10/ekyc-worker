@@ -267,11 +267,34 @@ public class AuditConsumerConfig {
 
     /**
      * The listener itself.
+     *
+     * <p><strong>THE QUALIFIER ON THE WRITER IS LOAD-BEARING.</strong> There are now
+     * TWO beans of type {@link AuditEventWriter} in the context: this module's
+     * {@code auditEventWriter}, over the audit consumer's pool, and
+     * {@code ocrServiceAuditWriter}, over the OCR correction service's pool. Task
+     * 8.12 added the second one.
+     *
+     * <p>Without the qualifier, Spring cannot choose between them and the context
+     * fails to start:
+     *
+     * <pre>
+     *   NoUniqueBeanDefinitionException: No qualifying bean of type
+     *   'com.ekyc.worker.audit.AuditEventWriter' available: expected single matching
+     *   bean but found 2: auditEventWriter,ocrServiceAuditWriter
+     * </pre>
+     *
+     * <p>And the qualifier is not a formality: the two writers write to DIFFERENT
+     * pools on purpose. The audit consumer's writer and its transaction manager are
+     * over one pool, so the dedup insert and the audit insert commit together. The
+     * OCR correction service's writer is over the OCR pool, so the correction, the
+     * risk flag and the audit event commit together. Swapping them would put the
+     * audit write on a different connection from its own transaction — which is the
+     * exact failure task 8.12 exists to prevent.
      */
     @Bean
     public AuditEventListener auditEventListener(
             @Qualifier("auditConsumerDedupService") ConsumerDedupService dedupService,
-            AuditEventWriter writer,
+            @Qualifier("auditEventWriter") AuditEventWriter writer,
             AuditProjectionWriter projectionWriter,
             @Qualifier("auditConsumerTransactionTemplate") TransactionTemplate transactionTemplate,
             @Qualifier("auditConsumerTenantContext") TenantContext tenantContext) {

@@ -1,6 +1,7 @@
 package com.ekyc.worker.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.sql.Connection;
@@ -62,11 +63,28 @@ class WorkerSchemaIsolationIT {
         // The migrations run as the OWNER (the superuser), because the application roles
         // deliberately have no DDL rights. This mirrors what FlywayFactory does in
         // production.
+        //
+        // THE AUDIT SCHEMA FIRST, THEN THE OCR SCHEMA. Not tidiness — the ocr schema's
+        // migration (ocr/V2) grants nothing on the audit schema, but the ocr schema's
+        // tables are the ones the correction service reads, and the audit role's grants
+        // are what the OCR service's own rights are checked against. Running the audit
+        // schema first also matches the platform's own rule: a grant on a table lives
+        // in the migration of the schema that OWNS the table, and the audit schema owns
+        // audit.audit_events.
         Flyway.configure()
                 .dataSource(ownerDataSource())
                 .locations("classpath:db/migration/audit")
                 .schemas("audit")
                 .defaultSchema("audit")
+                .createSchemas(false)
+                .load()
+                .migrate();
+
+        Flyway.configure()
+                .dataSource(ownerDataSource())
+                .locations("classpath:db/migration/ocr")
+                .schemas("ocr")
+                .defaultSchema("ocr")
                 .createSchemas(false)
                 .load()
                 .migrate();
@@ -268,6 +286,116 @@ class WorkerSchemaIsolationIT {
         assertThatThrownBy(() -> queryAsAppRole("ekyc_audit_app", "SELECT count(*) FROM client.clients"))
                 .isInstanceOf(SQLException.class)
                 .satisfies(e -> assertThat(e.getMessage()).contains("permission denied for schema"));
+    }
+
+    // -------------------------------------------------------------------------
+    //  The OCR correction service (task 8.12)
+    //
+    //  The OCR correction service is the SECOND role in the platform that spans
+    //  two schemas: `ocr` (the correction and the risk flag) and `audit` (the audit
+    //  event). The two writes must commit together, and one Spring transaction
+    //  cannot span two DataSources — so it is one pool and one role, holding
+    //  rights on both schemas.
+    //
+    //  That is an exception, and exceptions need assertions. These are the ones
+    //  that keep the exception the exception.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("the OCR correction service reaches BOTH schemas — and nothing else")
+    void theOcrCorrectionServiceReachesBothSchemasAndNothingElse() {
+        // The two schemas it legitimately spans.
+        assertThatCode(() -> queryAsAppRole(
+                "ekyc_ocr_service", "SELECT count(*) FROM ocr.ocr_results"))
+                .as("the correction service must be able to READ the readings it "
+                        + "corrects — the correction path reads the current value before "
+                        + "it writes the corrected one")
+                .doesNotThrowAnyException();
+
+        assertThatCode(() -> queryAsAppRole(
+                "ekyc_ocr_service", "SELECT count(*) FROM audit.audit_events"))
+                .as("the correction service must be able to READ the audit chain's tail — "
+                        + "an audit event is appended to a hash chain, so appending one "
+                        + "requires reading the previous event's hash")
+                .doesNotThrowAnyException();
+
+        // And no schema it has no business in.
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_ocr_service", "SELECT count(*) FROM workflow.audit_projection"))
+                .as("the correction service must NOT reach the workflow schema — the "
+                        + "audit projection is the API's read path, and a role that could "
+                        + "read it could read another tenant's decision trail")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for schema"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_ocr_service", "SELECT count(*) FROM document.documents"))
+                .as("the correction service must NOT reach the document schema")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for schema"));
+    }
+
+    @Test
+    @DisplayName("the OCR correction service CANNOT erase or rewrite the audit trail")
+    void theOcrCorrectionServiceCannotEraseOrRewriteTheAuditTrail() {
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_ocr_service", "DELETE FROM audit.audit_events"))
+                .as("a correction service that could delete an audit event could hide the "
+                        + "very correction it made")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_ocr_service", "UPDATE audit.audit_events SET action = 'X'"))
+                .as("a row that can be rewritten after the fact defeats the hash chain")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+    }
+
+    @Test
+    @DisplayName("the OCR correction service CANNOT erase or rewrite a HIGH RISK flag")
+    void theOcrCorrectionServiceCannotEraseOrRewriteARiskFlag() {
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_ocr_service", "DELETE FROM ocr.ocr_risk_flags"))
+                .as("a flag that can be removed is a case that can be waved through")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_ocr_service", "UPDATE ocr.ocr_risk_flags SET field_name = 'X'"))
+                .as("the flag is append-only, and the correction it describes cannot be "
+                        + "undone either")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+    }
+
+    @Test
+    @DisplayName("the OCR APP role — the one that RECORDS readings — cannot correct, "
+            + "and cannot flag a case")
+    void theOcrAppRoleCannotCorrectOrFlag() {
+        // The role that RECORDS what the engine read is a different role from the one
+        // that CORRECTS it. A role that could do both could flag a case on its own
+        // initiative, and the flag is the evidence that a critical identity field was
+        // changed.
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_ocr_app", "SELECT count(*) FROM ocr.ocr_risk_flags"))
+                .as("recording a reading is not flagging a case")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_ocr_app", "SELECT count(*) FROM audit.audit_events"))
+                .as("the role that records readings has no business in the audit schema")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for schema"));
     }
 
     @Test

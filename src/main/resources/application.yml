@@ -175,6 +175,32 @@ ekyc:
     document-service-username: ${EKYC_DB_USER_DOCUMENT_SERVICE:ekyc_document_service}
     document-service-password: ${EKYC_DB_PASSWORD_DOCUMENT_SERVICE:ekyc_local_dev}
 
+    # The OCR CORRECTION SERVICE role (worker task 8.12).
+    #
+    # A separate role from the `ocr:` entry above, for the same reason the document
+    # service has its own: RECORDING A READING and CORRECTING A READING are
+    # DIFFERENT POWERS. The `ocr:` role may record what the engine read. It may
+    # not correct it, and it may not raise the HIGH RISK flag — a role that could
+    # do both could flag a case on its own initiative, and a flag is the evidence
+    # that a critical identity field was changed.
+    #
+    # The correction path writes to TWO schemas — `ocr` (the correction and the risk
+    # flag) and `audit` (the audit event) — and those writes must commit TOGETHER.
+    # If the correction committed and the audit write then failed, the platform would
+    # hold a changed critical identity field with NO record of who changed it or what
+    # they changed it to, which is the exact state the requirement forbids.
+    #
+    # One Postgres connection CAN span both schemas, but one Spring transaction cannot
+    # span two DataSources. So there is one pool and one role, holding rights on
+    # both schemas.
+    #
+    # The role is narrow: USAGE on both schemas; SELECT and INSERT on ocr.ocr_results,
+    # ocr.ocr_risk_flags and audit.audit_events; and NOTHING else — no UPDATE, no
+    # DELETE, no DDL. The audit trail stays append-only, so the role that writes it
+    # cannot rewrite or erase it.
+    ocr-service-username: ${EKYC_DB_USER_OCR_SERVICE:ekyc_ocr_service}
+    ocr-service-password: ${EKYC_DB_PASSWORD_OCR_SERVICE:ekyc_local_dev}
+
   # ---------------------------------------------------------------------------
   # The audit retention job's schedule.
   #
