@@ -97,6 +97,20 @@ class WorkerSchemaIsolationIT {
                 .createSchemas(false)
                 .load()
                 .migrate();
+
+        // THE RISK SCHEMA LAST. The risk module's own migration (risk/V1) grants on
+        // nothing outside the risk schema — the risk service's rights ON the audit
+        // trail are granted by the audit schema's own migration (audit/V5), because a
+        // grant on a table lives in the migration of the schema that OWNS the table.
+        // The audit schema therefore has to be migrated first, which it is.
+        Flyway.configure()
+                .dataSource(ownerDataSource())
+                .locations("classpath:db/migration/risk")
+                .schemas("risk")
+                .defaultSchema("risk")
+                .createSchemas(false)
+                .load()
+                .migrate();
     }
 
     /**
@@ -396,6 +410,202 @@ class WorkerSchemaIsolationIT {
                 .isInstanceOf(SQLException.class)
                 .satisfies(e -> assertThat(e.getMessage())
                         .contains("permission denied for schema"));
+    }
+
+    @Test
+    @DisplayName("the RISK READER may read the configuration and NOTHING else")
+    void theRiskReaderMayReadTheConfigurationAndNothingElse() {
+        // The reader's job is to see the risk configuration. It is NOT the role that
+        // evaluates a case, and it is NOT the role that records an override.
+        assertThatCode(() -> queryAsAppRole(
+                "ekyc_risk_app", "SELECT count(*) FROM risk.risk_weights"))
+                .as("the reader must be able to read the weights it grades against")
+                .doesNotThrowAnyException();
+
+        assertThatCode(() -> queryAsAppRole(
+                "ekyc_risk_app", "SELECT count(*) FROM risk.risk_thresholds"))
+                .as("and the thresholds")
+                .doesNotThrowAnyException();
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_app", "SELECT count(*) FROM risk.risk_results"))
+                .as("but NOT the results — reading a configuration is not reading a "
+                        + "customer's risk grade, and the grade is what the customer is "
+                        + "judged on")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_app", "SELECT count(*) FROM risk.risk_overrides"))
+                .as("and NOT the overrides — an override is a Maker's decision about a "
+                        + "specific customer, and it is not the reader's business")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+    }
+
+    @Test
+    @DisplayName("the RISK READER may NOT evaluate a case, and may NOT record an override")
+    void theRiskReaderMayNotEvaluateOrOverride() {
+        // "Evaluating a case and overriding a human decision about it are DIFFERENT
+        // POWERS, and a role that could do both on its own initiative could stamp an
+        // override MAKER without any Maker having decided anything."
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_app", "INSERT INTO risk.risk_results ("
+                        + "client_id, evaluation_type, score, grade, factors_snapshot, "
+                        + "engine_version, risk_config_version) "
+                        + "VALUES (gen_random_uuid(), 'FINAL', 10, 'LOW', '{}'::jsonb, "
+                        + "'x', 1)"))
+                .as("the reader must NOT be able to store a risk grade — a grade that "
+                        + "could be written by a role nobody chose is a grade nobody "
+                        + "decided")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_app", "INSERT INTO risk.risk_overrides ("
+                        + "client_id, result_id, original_score, original_grade, "
+                        + "override_grade, reason, overridden_by) "
+                        + "VALUES (gen_random_uuid(), gen_random_uuid(), 10, 'LOW', "
+                        + "'HIGH', 'because', gen_random_uuid())"))
+                .as("and the reader must NOT be able to record an override — an override "
+                        + "exists to make a HUMAN decision attributable, and a "
+                        + "machine-written one stamped MAKER would be a lie")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+    }
+
+    @Test
+    @DisplayName("the RISK SERVICE may not rewrite a version's PROMISE")
+    void theRiskServiceMayNotRewriteAVersionsPromise() {
+        // The service may retire a version — that is what the `active` flag is for.
+        // It may not rewrite the version's CONTENT: not a weight, not a threshold, not
+        // the engine that interpreted it.
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service", "UPDATE risk.risk_weights SET weight = 0.99"))
+                .as("a weight that can be edited breaks the promise a version makes — "
+                        + "and a promise that can be withdrawn retroactively makes every "
+                        + "stored result unauditable")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service",
+                "UPDATE risk.risk_thresholds SET minimum_score = 0"))
+                .as("and the same for a threshold — 62 means nothing without knowing "
+                        + "where MEDIUM started")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service",
+                "UPDATE risk.risk_config_versions SET engine_version = 'x'"))
+                .as("and the engine version — a version's promise includes the engine "
+                        + "that interpreted it, and a result computed by one engine "
+                        + "cannot be reconstructed under another")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+    }
+
+    @Test
+    @DisplayName("the RISK SERVICE may not erase a result or an override")
+    void theRiskServiceMayNotEraseAResultOrAnOverride() {
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service", "DELETE FROM risk.risk_results"))
+                .as("a deleted result is a decision that never happened")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service", "DELETE FROM risk.risk_overrides"))
+                .as("and a deleted override is an override nobody made")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+    }
+
+    @Test
+    @DisplayName("the RISK SERVICE may not reach the schemas it has no business in")
+    void theRiskServiceMayNotReachOtherSchemas() {
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service", "SELECT count(*) FROM workflow.audit_projection"))
+                .as("the risk service must NOT reach the workflow schema — the audit "
+                        + "projection is the API's read path, and a role that could "
+                        + "read it could read another tenant's decision trail")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for schema"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service", "SELECT count(*) FROM document.documents"))
+                .as("and it must NOT reach the document schema — a risk evaluation has "
+                        + "no business reading the customer's documents")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for schema"));
+    }
+
+    @Test
+    @DisplayName("the RISK SERVICE may READ the OCR flag and may write nothing there")
+    void theRiskServiceMayReadTheOcrFlagAndMayWriteNothingThere() {
+        // THE ONE TABLE THE RISK SERVICE MAY READ OUTSIDE ITS OWN SCHEMAS.
+        //
+        // Scenario #15: a correction to a CRITICAL field is a risk signal, and the
+        // fact of the correction lives in the OCR module's flag table. So the risk
+        // service READS it — and only it.
+        //
+        // The three refusals are the point. A risk module that could raise its own
+        // flags could invent a HIGH RISK case out of nothing; one that could edit
+        // them could rewrite the evidence after the fact; one that could delete
+        // them could erase the signal it is supposed to be scoring.
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service", "INSERT INTO ocr.ocr_risk_flags "
+                        + "(client_id, ocr_result_id, field_name, corrected_by) "
+                        + "VALUES (gen_random_uuid(), gen_random_uuid(), 'full_name', "
+                        + "gen_random_uuid())"))
+                .as("the risk service must NOT raise the flag — only the OCR module "
+                        + "knows which fields are CRITICAL")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service", "UPDATE ocr.ocr_risk_flags SET field_name = 'x'"))
+                .as("and it must NOT edit it — the flag is the evidence that a "
+                        + "critical field was corrected, and evidence that can be "
+                        + "edited after the fact is not evidence")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service", "DELETE FROM ocr.ocr_risk_flags"))
+                .as("and it must NOT erase it — a risk module that could delete the "
+                        + "signal it is supposed to be scoring could make any HIGH "
+                        + "RISK case vanish")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        // AND NOT THE OCR MODULE'S WORKING DATA.
+        //
+        // The risk module reads the FLAG, not the corrections. ocr.ocr_results holds
+        // the original reads, and the risk module has no business reading them — a
+        // role that could read them could read every tenant's raw OCR values.
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_risk_service", "SELECT count(*) FROM ocr.ocr_results"))
+                .as("the risk service must NOT read the OCR module's working data — "
+                        + "it reads the FLAG, not the corrections")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
     }
 
     @Test

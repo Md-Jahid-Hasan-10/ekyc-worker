@@ -201,6 +201,42 @@ ekyc:
     ocr-service-username: ${EKYC_DB_USER_OCR_SERVICE:ekyc_ocr_service}
     ocr-service-password: ${EKYC_DB_PASSWORD_OCR_SERVICE:ekyc_local_dev}
 
+    # The RISK SERVICE's role — the one that evaluates a case and records a Maker's
+    # override of its grade (worker task 9.4).
+    #
+    # A separate role from the `risk:` entry above, for the same reason the document
+    # and OCR services have their own: EVALUATING A CASE and OVERRIDING A HUMAN
+    # DECISION ABOUT IT ARE DIFFERENT POWERS. The `risk:` role reads the factor
+    # catalogue, the weights and the thresholds. The service role may additionally
+    # INSERT a result and INSERT an override.
+    #
+    # A role that could do both on its own initiative could compute a score and then
+    # change it without anybody having decided anything — and the override record
+    # exists precisely so that a human decision is attributable, so a machine-written
+    # override stamped MAKER would be a lie.
+    #
+    # The evaluation path writes to TWO schemas — `risk` (the result) and `audit`
+    # (the audit event) — and those writes must commit TOGETHER. If the result
+    # committed and the audit write then failed, the platform would hold a risk grade
+    # with NO record of when it was computed or what it was computed from, and a
+    # Maker's override with no record of who made it. One Postgres connection CAN span
+    # both schemas, but one Spring transaction cannot span two DataSources. So there
+    # is one pool and one role, holding rights on both schemas.
+    #
+    # The role is narrow: USAGE on both schemas; SELECT and INSERT on the risk
+    # tables and on audit.audit_events; and NOTHING else — no UPDATE, no DELETE, no
+    # DDL. The audit trail stays append-only, and the versioned weights stay
+    # immutable: a version is a promise about what was in force.
+    #
+    # IT ALSO READS ONE TABLE OUTSIDE THOSE TWO SCHEMAS: `ocr.ocr_risk_flags`, and
+    # ONLY that table, and READ-ONLY. Scenario #15 — a correction to a CRITICAL
+    # field is a risk signal, and the fact of the correction lives in the OCR
+    # module's flag table, because only the OCR module knows which fields are
+    # CRITICAL. The risk module reads the FLAG; it never reads the OCR module's
+    # working data, and it can neither raise, edit nor erase a flag of its own.
+    risk-service-username: ${EKYC_DB_USER_RISK_SERVICE:ekyc_risk_service}
+    risk-service-password: ${EKYC_DB_PASSWORD_RISK_SERVICE:ekyc_local_dev}
+
   # ---------------------------------------------------------------------------
   # The audit retention job's schedule.
   #

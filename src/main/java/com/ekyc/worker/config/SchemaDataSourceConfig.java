@@ -5,6 +5,13 @@ import com.ekyc.worker.audit.AuditHashChain;
 import com.ekyc.worker.audit.AuditService;
 import com.ekyc.worker.common.TenantContext;
 import com.ekyc.worker.ocr.OcrCorrectionService;
+import com.ekyc.worker.risk.OcrRiskFlagSource;
+import com.ekyc.worker.risk.RiskFactorAssembler;
+import com.ekyc.worker.risk.RiskFactorService;
+import com.ekyc.worker.risk.RiskService;
+import com.ekyc.worker.risk.RiskThresholdService;
+import com.ekyc.worker.risk.RiskWeightService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zaxxer.hikari.HikariDataSource;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -405,5 +412,226 @@ public class SchemaDataSourceConfig {
             @Qualifier("ocrServiceAuditWriter") AuditEventWriter auditWriter,
             @Qualifier("ocrServiceTransactionTemplate") TransactionTemplate transactionTemplate) {
         return new OcrCorrectionService(jdbc, tenantContext, auditWriter, transactionTemplate);
+    }
+
+    /**
+     * The RISK SERVICE's DataSource — the role that may evaluate a case and record a
+     * Maker's override of its grade.
+     *
+     * <p><strong>ONE POOL, TWO SCHEMAS.</strong> The risk service writes to
+     * {@code risk.risk_results} and to {@code audit.audit_events}, and those two writes
+     * must commit TOGETHER — a stored risk result with no audit event is a decision
+     * nobody can see was made, and an audit event for a result that does not exist is
+     * an event about nothing.
+     *
+     * <p>A Spring transaction is bound to ONE DataSource instance. So two DataSources
+     * would mean two connections and two commits, and the failure this configuration
+     * exists to prevent would follow. This role therefore holds rights on both
+     * schemas, and one pool serves both — the same shape as the OCR correction path.
+     *
+     * <p><strong>AND A THIRD, READ-ONLY.</strong> The role may also READ
+     * {@code ocr.ocr_risk_flags} — and nothing else in the {@code ocr} schema.
+     * Scenario #15: a correction to a CRITICAL field is a risk signal, and the fact of
+     * the correction lives in the OCR module's flag table, because only the OCR module
+     * knows which fields are CRITICAL. The risk module reads the FLAG; it never reads
+     * the OCR module's working data, and it can neither raise, edit nor erase a flag
+     * of its own.
+     *
+     * <p>The search path is pinned to {@code risk}, but every statement in the risk
+     * module is schema-qualified anyway. The search path is a convenience, not the
+     * boundary; the boundary is the role's grants.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql},
+     * and its table-level grants are in the worker's
+     * {@code risk/V1__create_risk_tables.sql},
+     * {@code audit/V5__grant_risk_service_audit.sql} and
+     * {@code ocr/V3__grant_risk_service_ocr_flags.sql}.
+     */
+    @Bean
+    public DataSource riskServiceDataSource(SchemaDataSourceProperties properties) {
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setPoolName("ekyc-worker-risk-service-pool");
+        dataSource.setJdbcUrl(properties.getUrl());
+        dataSource.setUsername(properties.getRiskServiceUsername());
+        dataSource.setPassword(properties.getRiskServicePassword());
+        dataSource.setMaximumPoolSize(properties.getMaximumPoolSize());
+        dataSource.setMinimumIdle(properties.getMinimumIdle());
+        dataSource.setConnectionTimeout(properties.getConnectionTimeoutMs());
+        dataSource.setSchema("risk");
+        return dataSource;
+    }
+
+    /**
+     * The transaction manager over the RISK SERVICE's DataSource.
+     *
+     * <p><strong>IT MUST BE BUILT OVER THE SAME DataSource INSTANCE THE TEMPLATES
+     * USE.</strong> Spring keys the thread-bound connection by DataSource instance, so
+     * a transaction manager over a different instance would put the risk result and its
+     * audit event on two separate connections — with two separate commits, and two
+     * separate rollbacks.
+     */
+    @Bean
+    public PlatformTransactionManager riskServiceTransactionManager(
+            @Qualifier("riskServiceDataSource") DataSource riskServiceDataSource) {
+        return new DataSourceTransactionManager(riskServiceDataSource);
+    }
+
+    /**
+     * The RISK SERVICE's {@link JdbcTemplate}, over the service's DataSource.
+     *
+     * <p>Named distinctly from the per-schema {@code riskJdbcTemplate} so that no
+     * component can pick up the service's rights by accident — a component that wants
+     * to READ the risk configuration asks for {@code riskJdbcTemplate}, and one that
+     * wants to evaluate a case or record an override asks for
+     * {@code riskServiceJdbcTemplate}.
+     */
+    @Bean
+    public JdbcTemplate riskServiceJdbcTemplate(
+            @Qualifier("riskServiceDataSource") DataSource riskServiceDataSource) {
+        return new JdbcTemplate(riskServiceDataSource);
+    }
+
+    /**
+     * The transaction template the risk service runs its evaluations in.
+     */
+    @Bean
+    public TransactionTemplate riskServiceTransactionTemplate(
+            @Qualifier("riskServiceTransactionManager")
+                    PlatformTransactionManager riskServiceTransactionManager) {
+        return new TransactionTemplate(riskServiceTransactionManager);
+    }
+
+    /**
+     * The tenant-context helper the risk service uses.
+     *
+     * <p>Over the risk service's DataSource, so that the {@code set_config} it runs
+     * lands on the transaction's own connection — the one the RLS policy governs. A
+     * helper over a different pool would set the context on a connection the write
+     * does not use, and every statement would be refused by the policy.
+     */
+    @Bean
+    public TenantContext riskServiceTenantContext(
+            @Qualifier("riskServiceJdbcTemplate") JdbcTemplate jdbc) {
+        return new TenantContext(jdbc);
+    }
+
+    /**
+     * The RISK SERVICE's audit writer.
+     *
+     * <p><strong>A SECOND AUDIT WRITER, OVER THE RISK SERVICE'S OWN POOL.</strong> The
+     * audit consumer's writer is over the {@code auditConsumerDataSource}, and using it
+     * here would put the risk result's audit event on a DIFFERENT CONNECTION from the
+     * result itself — with its own commit, and its own rollback.
+     *
+     * <p>It is a SECOND instance of the same port, not a second implementation. The
+     * {@link AuditHashChain} is shared, so the hash chain is computed identically
+     * whichever writer wrote the row.
+     */
+    @Bean
+    public AuditEventWriter riskServiceAuditWriter(
+            @Qualifier("riskServiceJdbcTemplate") JdbcTemplate jdbc,
+            AuditHashChain auditHashChain) {
+        return new AuditService(jdbc, auditHashChain);
+    }
+
+    /**
+     * The risk module's factor catalogue.
+     *
+     * <p>Takes the tenant context and the transaction template because the catalogue
+     * tables are RLS-protected and the setting the policy reads is transaction-local.
+     * Without a transaction the context is discarded before the write runs, and the
+     * policy refuses the INSERT.
+     */
+    @Bean
+    public RiskFactorService riskFactorService(
+            @Qualifier("riskServiceJdbcTemplate") JdbcTemplate jdbc,
+            @Qualifier("riskServiceTenantContext") TenantContext tenantContext,
+            @Qualifier("riskServiceTransactionTemplate") TransactionTemplate transactionTemplate) {
+        return new RiskFactorService(jdbc, tenantContext, transactionTemplate);
+    }
+
+    /**
+     * The risk module's versioned weights.
+     */
+    @Bean
+    public RiskWeightService riskWeightService(
+            @Qualifier("riskServiceJdbcTemplate") JdbcTemplate jdbc,
+            @Qualifier("riskServiceTenantContext") TenantContext tenantContext,
+            @Qualifier("riskServiceTransactionTemplate") TransactionTemplate transactionTemplate) {
+        return new RiskWeightService(jdbc, tenantContext, transactionTemplate);
+    }
+
+    /**
+     * The risk module's versioned thresholds.
+     */
+    @Bean
+    public RiskThresholdService riskThresholdService(
+            @Qualifier("riskServiceJdbcTemplate") JdbcTemplate jdbc,
+            @Qualifier("riskServiceTenantContext") TenantContext tenantContext,
+            @Qualifier("riskServiceTransactionTemplate") TransactionTemplate transactionTemplate) {
+        return new RiskThresholdService(jdbc, tenantContext, transactionTemplate);
+    }
+
+    /**
+     * The risk module's entry point.
+     *
+     * <p>Wired with the risk service's own template, tenant context, audit writer and
+     * transaction template — all over ONE pool, so the risk result and its audit event
+     * commit together.
+     */
+    @Bean
+    public RiskService riskService(
+            @Qualifier("riskServiceJdbcTemplate") JdbcTemplate jdbc,
+            @Qualifier("riskServiceTenantContext") TenantContext tenantContext,
+            RiskWeightService weightService,
+            RiskThresholdService thresholdService,
+            @Qualifier("riskServiceAuditWriter") AuditEventWriter auditWriter,
+            @Qualifier("riskServiceTransactionTemplate") TransactionTemplate transactionTemplate,
+            ObjectMapper objectMapper) {
+        return new RiskService(jdbc, tenantContext, weightService, thresholdService,
+                auditWriter, transactionTemplate, objectMapper);
+    }
+
+    /**
+     * The adapter that answers "was a critical field corrected for this case?" by asking
+     * the OCR module's flag table.
+     *
+     * <p><strong>IT RUNS OVER THE RISK SERVICE'S OWN POOL.</strong> The risk service's
+     * role holds rights on three schemas — {@code ocr}, {@code risk} and {@code audit} —
+     * and one pool serves all three. The reason is the same one that put the audit
+     * writer on this pool: a Spring transaction binds its connection by DataSource
+     * INSTANCE, so a SECOND pool for the OCR read would put the read on a different
+     * connection from the result it feeds — with its own commit, and its own
+     * visibility rules.
+     *
+     * <p>The read needs no transaction of its own to be CORRECT, but it does need one
+     * to be VISIBLE: the RLS policy reads a transaction-local setting, so a read with
+     * no tenant context matches zero rows rather than raising an error — the quiet
+     * failure. The adapter opens its own transaction for that reason.
+     */
+    @Bean
+    public OcrRiskFlagSource ocrRiskFlagSource(
+            @Qualifier("riskServiceJdbcTemplate") JdbcTemplate jdbc,
+            @Qualifier("riskServiceTenantContext") TenantContext tenantContext,
+            @Qualifier("riskServiceTransactionTemplate") TransactionTemplate transactionTemplate) {
+        return new OcrRiskFlagSource(jdbc, tenantContext, transactionTemplate);
+    }
+
+    /**
+     * The assembler that turns what is KNOWN about a case into the factor values the
+     * engine weighs.
+     *
+     * <p><strong>WHY THE ENGINE IS NOT INJECTED AND THE ASSEMBLER IS.</strong> Task
+     * 9.4: "the engine is PURE: evaluate(factors) takes inputs and returns a result. It
+     * does not read the database itself — the caller assembles the factors." So the
+     * engine takes a list of values, and this is the thing that builds that list.
+     *
+     * <p>The assembler is given the OCR adapter rather than the OCR adapter's table, so
+     * the risk package's own code never names the OCR module's tables. The coupling is
+     * visible in ONE place — here, in the wiring.
+     */
+    @Bean
+    public RiskFactorAssembler riskFactorAssembler(OcrRiskFlagSource ocrRiskFlagSource) {
+        return new RiskFactorAssembler(ocrRiskFlagSource);
     }
 }
