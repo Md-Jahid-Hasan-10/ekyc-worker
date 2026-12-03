@@ -241,6 +241,49 @@ public class SchemaDataSourceProperties {
      */
     private String ocrServicePassword = "ekyc_local_dev";
 
+    /**
+     * The username of the RISK SERVICE role — the one that may evaluate a case and
+     * record a Maker's override of its grade.
+     *
+     * <p><strong>WHY THIS ROLE EXISTS SEPARATELY FROM {@code ekyc_risk_app}.</strong>
+     * Evaluating a case and OVERRIDING a human decision about it are different powers.
+     * A role that could do both on its own initiative could compute a score and then
+     * change it without anybody having decided anything — and the override record
+     * exists precisely so that a human decision is attributable, so a machine-written
+     * override stamped {@code MAKER} would be a lie.
+     *
+     * <p>So {@code ekyc_risk_service} may INSERT results and overrides and READ the
+     * configuration, and {@code ekyc_risk_app} has no rights on results or overrides
+     * at all.
+     *
+     * <p><strong>WHY IT NEEDS RIGHTS ON TWO SCHEMAS.</strong> The risk result and its
+     * audit event must commit TOGETHER — two DataSources would mean two connections
+     * and two commits, because Spring binds a transaction's connection by DataSource
+     * INSTANCE. This is the same constraint the OCR correction path and the audit
+     * consumer already live with.
+     *
+     * <p><strong>AND ON A THIRD, READ-ONLY.</strong> Scenario #15: a correction to a
+     * CRITICAL field is a risk signal, and the fact of the correction lives in the OCR
+     * module's flag table — because only the OCR module knows which fields are
+     * CRITICAL. The risk service may READ {@code ocr.ocr_risk_flags} and nothing else
+     * in that schema: it may not raise, edit or erase a flag, and it may not read the
+     * OCR module's working data.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql};
+     * its table-level grants are in the worker's
+     * {@code risk/V1__create_risk_tables.sql},
+     * {@code audit/V5__grant_risk_service_audit.sql} and
+     * {@code ocr/V3__grant_risk_service_ocr_flags.sql}.
+     */
+    private String riskServiceUsername = "ekyc_risk_service";
+
+    /**
+     * The password of the risk service role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String riskServicePassword = "ekyc_local_dev";
+
     public String getUrl() {
         return url;
     }
@@ -403,6 +446,43 @@ public class SchemaDataSourceProperties {
      */
     public void setOcrServicePassword(String ocrServicePassword) {
         this.ocrServicePassword = ocrServicePassword;
+    }
+
+    /**
+     * Returns the RISK SERVICE role's username — the one that may evaluate a case and
+     * record an override.
+     *
+     * @return the username
+     */
+    public String getRiskServiceUsername() {
+        return riskServiceUsername;
+    }
+
+    /**
+     * Sets the RISK SERVICE role's username.
+     *
+     * @param riskServiceUsername the username
+     */
+    public void setRiskServiceUsername(String riskServiceUsername) {
+        this.riskServiceUsername = riskServiceUsername;
+    }
+
+    /**
+     * Returns the RISK SERVICE role's password.
+     *
+     * @return the password
+     */
+    public String getRiskServicePassword() {
+        return riskServicePassword;
+    }
+
+    /**
+     * Sets the RISK SERVICE role's password.
+     *
+     * @param riskServicePassword the password
+     */
+    public void setRiskServicePassword(String riskServicePassword) {
+        this.riskServicePassword = riskServicePassword;
     }
 
     /**

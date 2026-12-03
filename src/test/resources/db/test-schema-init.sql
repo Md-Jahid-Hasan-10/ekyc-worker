@@ -174,6 +174,38 @@ CREATE ROLE ekyc_risk_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
 CREATE SCHEMA risk AUTHORIZATION ekyc_risk_app;
 GRANT USAGE ON SCHEMA risk TO ekyc_risk_app;
 
+-- The RISK SERVICE role (worker task 9.4). It evaluates cases and records a
+-- Maker's override of a grade.
+--
+-- WHY A SEPARATE ROLE FROM ekyc_risk_app. Evaluating a case and OVERRIDING a
+-- human decision about it are different powers. A role that could do both on its
+-- own initiative could compute a score and then change it without anybody having
+-- decided anything, and the override record — which exists precisely so that a
+-- human decision is attributable — would say "MAKER" for something no Maker did.
+--
+-- So ekyc_risk_service may INSERT results and overrides and READ the
+-- configuration; ekyc_risk_app has no rights on results or overrides at all.
+--
+-- ONE POOL, THREE SCHEMAS. The risk service writes to risk.risk_results AND to
+-- audit.audit_events, and those two writes must commit TOGETHER: a stored risk
+-- result with no audit event is a decision nobody can see was made, and an audit
+-- event for a result that does not exist is an event about nothing. Two
+-- DataSources would mean two connections and two commits — Spring binds a
+-- transaction's connection by DataSource INSTANCE.
+--
+-- The third schema is ocr, and it is READ-ONLY, and the reason is scenario #15:
+-- a correction to a CRITICAL field flags the case as HIGH RISK, and the risk
+-- module is the module that grades the case. The flag lives in the OCR module's
+-- table because only the OCR module knows which fields are CRITICAL.
+--
+-- The table-level grants are in the worker's risk/V1__create_risk_tables.sql, in
+-- the audit schema's own migration, and in the ocr schema's own migration
+-- (ocr/V3), because a GRANT on a table that does not exist yet fails and this
+-- script runs BEFORE Flyway creates the tables.
+CREATE ROLE ekyc_risk_service LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA risk TO ekyc_risk_service;
+
 CREATE ROLE ekyc_notification_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA notification AUTHORIZATION ekyc_notification_app;
@@ -207,6 +239,28 @@ GRANT USAGE ON SCHEMA audit TO ekyc_audit_app;
 -- worker's ocr/V2__flag_high_risk_corrections.sql, because a GRANT on a table
 -- that does not exist yet fails and this script runs BEFORE Flyway creates it.
 GRANT USAGE ON SCHEMA audit TO ekyc_ocr_service;
+
+-- The RISK SERVICE's right on the audit schema (worker task 9.4).
+--
+-- The risk service writes to risk.risk_results AND to audit.audit_events, and
+-- those two writes must commit in ONE transaction — for the same reason the
+-- correction path does. See the role's explanation above.
+--
+-- The table-level grant (INSERT on audit.audit_events, and no DELETE) is in the
+-- AUDIT schema's own migration, because a GRANT on a table that does not exist yet
+-- fails and this script runs BEFORE Flyway creates it.
+GRANT USAGE ON SCHEMA audit TO ekyc_risk_service;
+
+-- The RISK SERVICE's right on the OCR schema (worker task 9.4, scenario #15).
+--
+-- The risk module must READ the HIGH RISK flag, because a correction to a
+-- CRITICAL field is itself a risk signal. The flag lives in the OCR module's
+-- table because only the OCR module knows which fields are CRITICAL.
+--
+-- The table-level grant is SELECT only, and lives in the OCR schema's own
+-- migration (ocr/V3), because a GRANT on a table that does not exist yet fails
+-- and this script runs BEFORE Flyway creates it.
+GRANT USAGE ON SCHEMA ocr TO ekyc_risk_service;
 
 CREATE ROLE ekyc_branch_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
