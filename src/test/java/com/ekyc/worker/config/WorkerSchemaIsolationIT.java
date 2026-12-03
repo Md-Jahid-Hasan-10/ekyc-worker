@@ -198,6 +198,67 @@ class WorkerSchemaIsolationIT {
     }
 
     @Test
+    @DisplayName("the worker role CANNOT query the workflow schema — only the consumer may, "
+            + "and only to INSERT into the audit projection")
+    void theWorkerRoleStillCannotReachTheWorkflowSchema() {
+        // Task 5.13 widened ONE role's reach into the workflow schema: the audit CONSUMER,
+        // which writes the read projection. The `ekyc_audit_app` role — the plain worker
+        // role — is NOT widened, and this asserts that.
+        //
+        // This is the assertion that keeps the exception the exception. A grant that
+        // spreads to a second role would be a second door into the API's schema, and
+        // nothing else in the suite would notice.
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_audit_app", "SELECT count(*) FROM workflow.audit_projection"))
+                .as("ekyc_audit_app must NOT reach the workflow schema at all — only the "
+                        + "audit consumer was given that privilege")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for schema"));
+    }
+
+    @Test
+    @DisplayName("the audit consumer holds INSERT on the projection and NOTHING else")
+    void theAuditConsumerHoldsOnlyInsertOnTheProjection() {
+        // The narrowest grant in the platform, asserted by BEHAVIOUR.
+        //
+        // The catalogue check would be enough for the privilege this role must NOT have,
+        // but a privilege can also arrive through a role INHERITANCE or a PUBLIC grant —
+        // so the negative cases are proved by trying them.
+        //
+        // The consumer may INSERT — that is its job. It may NOT read, because the worker
+        // appends and never reads back, and a role that could read every tenant's
+        // projection could read every tenant's audit trail through it. It may NOT update
+        // or delete, because a decision trail that can be edited or erased is not a
+        // decision trail.
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_audit_consumer", "SELECT count(*) FROM workflow.audit_projection"))
+                .as("the consumer must not be able to READ the projection")
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .contains("permission denied for table"));
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_audit_consumer", "UPDATE workflow.audit_projection SET action = 'X'"))
+                .as("a decision trail that can be EDITED is not a decision trail")
+                .isInstanceOf(SQLException.class);
+
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_audit_consumer", "DELETE FROM workflow.audit_projection"))
+                .as("a decision trail that can be ERASED is not a decision trail")
+                .isInstanceOf(SQLException.class);
+    }
+
+    @Test
+    @DisplayName("the audit consumer cannot reach any OTHER table in the workflow schema")
+    void theAuditConsumerCannotReachOtherWorkflowTables() {
+        assertThatThrownBy(() -> queryAsAppRole(
+                "ekyc_audit_consumer", "SELECT count(*) FROM workflow.kyc_applications"))
+                .as("one table in the workflow schema is reachable — and only to INSERT")
+                .isInstanceOf(SQLException.class);
+    }
+
+    @Test
     @DisplayName("the worker's audit role CANNOT query the session or client schemas either")
     void workerCannotQuerySessionOrClientSchema() {
         assertThatThrownBy(() -> queryAsAppRole("ekyc_audit_app", "SELECT count(*) FROM session.sessions"))

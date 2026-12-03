@@ -1,0 +1,88 @@
+-- ---------------------------------------------------------------------------
+-- V3 — the audit consumer's privilege to write the READ PROJECTION (task 5.13).
+--
+-- WHY THIS IS A SEPARATE MIGRATION
+--
+-- The projection is a table in the `workflow` schema, and the `workflow`
+-- schema belongs to ekyc-api — it is Jahid's, not the worker's. The worker
+-- does not create it and does not own it. This migration grants on it and
+-- changes nothing else about it.
+--
+-- The grants on the worker's OWN tables live in V1, in the same migration
+-- that creates them, so they cannot drift from the tables they grant on. That
+-- reasoning does NOT apply here, because this migration does not create the
+-- table — so it is separated out, and it is the one place in the worker
+-- where a grant refers to an object the worker does not own.
+--
+-- WHY THE WORKER NEEDS IT AT ALL
+--
+-- The API must serve a case's decision trail on GET /api/v1/kyc-records/{id}.
+-- The audit trail lives in the `audit` schema, which ekyc-api may not read,
+-- and cross-schema queries are forbidden. So the worker writes a SECOND row —
+-- a projection — into `workflow`, and the API reads it through
+-- `workflow.case_audit_view`, inside its own schema, RLS-scoped.
+--
+-- The projection row and the audit row must commit TOGETHER, so that a crash
+-- between them cannot leave a decision trail that exists in one schema and
+-- not the other. That is why the write happens through the audit consumer's
+-- EXISTING pool, on the SAME connection, in the SAME transaction — see
+-- AuditConsumerConfig.
+--
+-- WHY THIS IS THE NARROWEST GRANT IN THE PLATFORM
+--
+--   ekyc_audit_app        audit only                 SELECT, INSERT
+--   ekyc_audit_consumer  audit + shared + workflow  SELECT, INSERT (audit, shared)
+--                                                    INSERT (workflow.audit_projection)
+--   ekyc_audit_retention audit only                 DELETE
+--
+-- The consumer gets INSERT on the projection and NOTHING ELSE:
+--
+--   * no SELECT — the worker appends to the projection and never reads it
+--     back. Reading is not something a writer needs to do, and a role that
+--     could read every tenant's projection could read every tenant's audit
+--     trail through it.
+--   * no UPDATE, no DELETE — a decision trail that can be edited or erased
+--     is not a decision trail.
+--   * no DDL, and no rights on any OTHER table in `workflow`.
+--
+-- So the worker can append to the projection and can do nothing else to it.
+--
+-- WHY A GRANT HERE AND NOT IN THE INFRA INIT SCRIPT
+--
+-- A GRANT on a table that does not exist yet FAILS. The projection table is
+-- created by ekyc-api's `workflow/V7__create_audit_projection.sql`, which
+-- runs in the API's own Flyway instance, in a different repository, and
+-- possibly at a different moment. A GRANT in init/ would have to run first,
+-- and would fail.
+--
+-- So the schema-level USAGE grant goes in init/02-worker-roles.sql — where
+-- every other schema-level grant already lives — and the TABLE-level grant
+-- goes here, where the table is expected to exist. This is the same
+-- arrangement the audit table's own grants use.
+--
+-- THE ORDERING PROBLEM, AND WHY IT FAILS LOUDLY
+--
+-- This migration grants on `workflow.audit_projection`. If the API's V7 has
+-- not been applied, the table does not exist, and the GRANT below FAILS —
+-- loudly, at startup, with a message naming the missing relation.
+--
+-- That is the correct failure. The alternative is a GRANT written to tolerate
+-- a missing table, which would leave the worker unable to write the
+-- projection and every audit event failing at runtime instead — a much
+-- harder failure to diagnose, and one that looks like a Kafka problem.
+--
+-- It also means the two halves of task 5.13 must land TOGETHER: this
+-- migration and the API's V7. One without the other is a broken deployment.
+-- ---------------------------------------------------------------------------
+
+-- The schema-level privilege. The consumer needs USAGE on `workflow` to
+-- resolve the table's name at all.
+--
+-- This is the only statement in this migration that could live in
+-- init/02-worker-roles.sql instead, and it is here so that the whole
+-- exception — the schema access AND the table access — is visible in one
+-- file, in one place, next to the reasoning for it.
+GRANT USAGE ON SCHEMA workflow TO ekyc_audit_consumer;
+
+-- The table-level privilege. INSERT and nothing else.
+GRANT INSERT ON workflow.audit_projection TO ekyc_audit_consumer;

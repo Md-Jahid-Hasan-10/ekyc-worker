@@ -44,6 +44,63 @@ CREATE SCHEMA workflow AUTHORIZATION ekyc_workflow_app;
 GRANT USAGE ON SCHEMA workflow TO ekyc_workflow_app;
 
 -- ---------------------------------------------------------------------------
+-- THE AUDIT READ PROJECTION (task 5.13).
+--
+-- The table the worker writes its projection rows into, and the one the
+-- API reads through `workflow.case_audit_view`.
+--
+-- It lives in the `workflow` schema because the API owns that schema and may
+-- not read the `audit` one — so the decision trail is projected INTO the
+-- API's own schema, where the API can serve it synchronously.
+--
+-- WHY IT IS CREATED HERE, IN THE WORKER'S FIXTURE.
+--
+-- In production this table is created by ekyc-api's
+-- `workflow/V7__create_audit_projection.sql`. That migration is not applied
+-- in the worker's test container — the worker's Flyway instance migrates the
+-- `audit` and `document` schemas, and `workflow` belongs to the API.
+--
+-- But the worker's own migration `audit/V3__grant_audit_projection.sql`
+-- GRANTS on this table, and a GRANT on a table that does not exist FAILS.
+-- So the fixture creates the table, exactly as the API's V7 would, and the
+-- worker's migration then grants on it.
+--
+-- The columns and the policy are the API's V7's, copied here verbatim. If
+-- the two drift, the worker's projection insert would fail against the real
+-- table — loudly, and at the first event — so a drift cannot go unnoticed.
+-- ---------------------------------------------------------------------------
+CREATE TABLE workflow.audit_projection (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    event_id uuid NOT NULL,
+    client_id uuid NOT NULL,
+    session_id uuid,
+    application_id uuid,
+    sequence_number bigint NOT NULL,
+    event_type text NOT NULL,
+    action text NOT NULL,
+    resource_type text,
+    resource_id text,
+    actor_type text NOT NULL,
+    actor_id text,
+    payload jsonb NOT NULL,
+    payload_hash text NOT NULL,
+    occurred_at timestamptz NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    correlation_id text,
+    event_hash text NOT NULL,
+    previous_hash text,
+    CONSTRAINT uq_audit_projection_event_id UNIQUE (event_id)
+);
+
+ALTER TABLE workflow.audit_projection ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workflow.audit_projection FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation ON workflow.audit_projection
+    USING (client_id = NULLIF(current_setting('app.client_id', true), '')::uuid);
+
+GRANT SELECT ON workflow.audit_projection TO ekyc_workflow_app;
+
+-- ---------------------------------------------------------------------------
 -- The worker's nine capability schemas.
 -- ---------------------------------------------------------------------------
 CREATE ROLE ekyc_document_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
@@ -169,6 +226,18 @@ GRANT USAGE ON SCHEMA shared TO ekyc_shared_publisher;
 -- NO UPDATE, NO DELETE and no DDL for the consumer role. It owns neither schema. The
 -- audit table stays append-only, so nobody who can reach it through this pool can rewrite
 -- history — which is the whole point of the tamper-evidence design (decision D20).
+--
+-- AND A THIRD SCHEMA, FOR TASK 5.13.
+--
+-- The consumer also writes the audit READ PROJECTION into `workflow.audit_projection`,
+-- so the API can serve a case's decision trail from its own schema. That write must
+-- commit with the audit write, so it goes through the same pool, on the same connection,
+-- in the same transaction.
+--
+-- The privilege is the narrowest in the platform: INSERT on that one table and NOTHING
+-- ELSE. No SELECT (the worker appends and never reads back — and a role that could read
+-- every tenant's projection could read every tenant's audit trail through it), no
+-- UPDATE, no DELETE, no DDL, and no rights on any other table in `workflow`.
 --
 -- This role is created by Jahid in ekyc-api's task 5.4 (hand-off H4a, alongside
 -- ekyc_shared_publisher). The grants on shared.consumer_dedup below are part of that

@@ -745,6 +745,7 @@ class AuditEventListenerIT {
         AuditEventListener listener = new AuditEventListener(
                 new ConsumerDedupService(jdbc),
                 writer,
+                new AuditProjectionWriter(jdbc),
                 transactions,
                 new TenantContext(jdbc));
 

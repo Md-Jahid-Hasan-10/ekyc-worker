@@ -4,6 +4,7 @@ import com.ekyc.contracts.envelope.EventEnvelope;
 import com.ekyc.worker.audit.AuditEventListener;
 import com.ekyc.worker.audit.AuditEventWriter;
 import com.ekyc.worker.audit.AuditHashChain;
+import com.ekyc.worker.audit.AuditProjectionWriter;
 import com.ekyc.worker.audit.AuditService;
 import com.ekyc.worker.common.ConsumerDedupService;
 import com.ekyc.worker.common.TenantContext;
@@ -63,6 +64,20 @@ import org.springframework.transaction.support.TransactionTemplate;
  * {@code UPDATE} or {@code DELETE} an audit row, so nobody who can reach the audit table
  * through this pool can rewrite history. What the role CAN do is insert a new row — which is
  * the only thing an append-only audit trail needs.
+ *
+ * <p><strong>AND A THIRD SCHEMA, FOR TASK 5.13.</strong> The consumer also writes the audit
+ * READ PROJECTION into {@code workflow.audit_projection}, so that the API can serve a
+ * case's decision trail from its own schema. That write must commit with the audit write —
+ * a decision trail that exists in one schema and not the other is a divergence — so it
+ * goes through the SAME pool, on the SAME connection, in the SAME transaction.
+ *
+ * <p>The projection is the worker's ONLY write outside the schemas it owns, and the
+ * privilege is the narrowest in the platform: {@code INSERT} on
+ * {@code workflow.audit_projection}, and <strong>nothing else</strong>. The role cannot
+ * {@code SELECT} the projection, cannot {@code UPDATE} it, cannot {@code DELETE} it, and
+ * cannot reach any other table in {@code workflow}. The worker appends to the projection
+ * and can do nothing else to it — and it cannot even read back what it wrote, because
+ * reading is not something a writer needs to do.
  *
  * <p><strong>Why the container is built here rather than by an annotation.</strong> The
  * worker depends on the bare {@code spring-kafka} library, not on
@@ -204,6 +219,39 @@ public class AuditConsumerConfig {
     }
 
     /**
+     * The projection writer's {@link JdbcTemplate}, over the audit consumer's DataSource.
+     *
+     * <p><strong>IT MUST BE THE SAME DataSource INSTANCE.</strong> This is a SECOND
+     * template over the SAME pool, not a second pool. Spring binds a transaction's
+     * connection by DataSource instance, so a template over a different instance would put
+     * the projection insert on a different connection — with its own commit, and its own
+     * rollback.
+     *
+     * <p>That would defeat the whole point of task 5.13. The projection row and the audit
+     * row must commit TOGETHER, so that a crash between them cannot leave a decision trail
+     * that exists in one schema and not the other — a divergence that is invisible to
+     * everything except a caller who happened to look for it.
+     */
+    @Bean
+    public JdbcTemplate auditProjectionJdbcTemplate(
+            @Qualifier("auditConsumerDataSource") DataSource auditConsumerDataSource) {
+        return new JdbcTemplate(auditConsumerDataSource);
+    }
+
+    /**
+     * The read-projection writer (task 5.13).
+     *
+     * <p>Over the audit consumer's DataSource, for the same reason as every other bean in
+     * this class: the projection insert must land on the SAME connection as the dedup and
+     * audit inserts.
+     */
+    @Bean
+    public AuditProjectionWriter auditProjectionWriter(
+            @Qualifier("auditProjectionJdbcTemplate") JdbcTemplate jdbc) {
+        return new AuditProjectionWriter(jdbc);
+    }
+
+    /**
      * The audit chain's hash computation.
      *
      * <p>A bean of its own because the hash computation is pure and shared: the writer
@@ -224,9 +272,11 @@ public class AuditConsumerConfig {
     public AuditEventListener auditEventListener(
             @Qualifier("auditConsumerDedupService") ConsumerDedupService dedupService,
             AuditEventWriter writer,
+            AuditProjectionWriter projectionWriter,
             @Qualifier("auditConsumerTransactionTemplate") TransactionTemplate transactionTemplate,
             @Qualifier("auditConsumerTenantContext") TenantContext tenantContext) {
-        return new AuditEventListener(dedupService, writer, transactionTemplate, tenantContext);
+        return new AuditEventListener(
+                dedupService, writer, projectionWriter, transactionTemplate, tenantContext);
     }
 
     /**
