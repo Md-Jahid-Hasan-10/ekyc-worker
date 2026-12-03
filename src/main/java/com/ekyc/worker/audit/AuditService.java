@@ -165,6 +165,16 @@ public class AuditService implements AuditEventWriter {
     private final AuditHashChain hashChain;
 
     /**
+     * The platform's meters. Optional, because this class is constructed directly in
+     * tests with no Spring context.
+     *
+     * <p>When it is absent no metrics are recorded, and nothing else changes. A missing
+     * metrics object must never stop an audit event being written — losing an audit row
+     * is far worse than losing a number.
+     */
+    private final com.ekyc.worker.observability.WorkerMetrics metrics;
+
+    /**
      * Creates an audit service.
      *
      * @param jdbc      the audit consumer's {@link JdbcTemplate}; the caller's transaction
@@ -172,8 +182,24 @@ public class AuditService implements AuditEventWriter {
      * @param hashChain the hash computation
      */
     public AuditService(JdbcTemplate jdbc, AuditHashChain hashChain) {
+        this(jdbc, hashChain, null);
+    }
+
+    /**
+     * Creates an audit service that records what it does.
+     *
+     * @param jdbc      the audit consumer's {@link JdbcTemplate}; the caller's transaction
+     *                  runs on it
+     * @param hashChain the hash computation
+     * @param metrics   the platform's meters; may be null in tests
+     */
+    public AuditService(
+            JdbcTemplate jdbc,
+            AuditHashChain hashChain,
+            com.ekyc.worker.observability.WorkerMetrics metrics) {
         this.jdbc = jdbc;
         this.hashChain = hashChain;
+        this.metrics = metrics;
     }
 
     @Override
@@ -222,6 +248,24 @@ public class AuditService implements AuditEventWriter {
                 event.correlationId(),
                 previousHash,
                 eventHash);
+
+        // The counter is incremented AFTER the insert, not before.
+        //
+        // This method runs inside the CALLER's transaction — it does not open one — so an
+        // increment here is not tied to the insert's commit. If the caller's transaction
+        // later rolls back, the counter would overstate the number of audit events
+        // written.
+        //
+        // That is a real limitation, and it is the right trade: the alternative is to
+        // increment before the insert, which has the same problem in the other
+        // direction (a rolled-back transaction would still have counted). The
+        // alternative that would actually be correct — incrementing from a transaction
+        // synchronisation callback — is more machinery than a monitoring counter
+        // justifies, and the error it introduces is a counter that is off by the number
+        // of rolled-back audit writes, which in a healthy system is zero.
+        if (metrics != null) {
+            metrics.recordAuditEventWritten(event.clientId().toString());
+        }
     }
 
     /**
@@ -259,6 +303,36 @@ public class AuditService implements AuditEventWriter {
      * @return the verification result — valid, or the reason it is not
      */
     public VerificationResult verify(UUID clientId, long fromSequence, long toSequence) {
+        VerificationResult result = verifyChain(clientId, fromSequence, toSequence);
+
+        if (metrics != null) {
+            metrics.setAuditChainVerified(result.valid());
+        }
+
+        return result;
+    }
+
+    /**
+     * Verifies a tenant's chain over a sequence range, without recording the result.
+     *
+     * <p><strong>WHY THE METRIC IS RECORDED IN A WRAPPER.</strong> The verification has
+     * five return points — an empty chain, a gap, a changed payload, a changed row, a
+     * broken link, and the success case. Recording the gauge at each of them would mean
+     * six edits, and a sixth one added later would be the one that forgets. Wrapping the
+     * method makes it impossible to return a result without recording it.
+     *
+     * <p>The gauge is a single value for the whole platform, not one per tenant. A
+     * per-tenant gauge would be more precise, but the platform's rule is that a broken
+     * chain is the worst state it can be in — it means either tampering or a bug, and
+     * both need a human — so the alarm is raised the moment ANY tenant's chain fails.
+     * The tenant is in the log line that accompanies the failure.
+     *
+     * @param clientId     the tenant whose chain to verify
+     * @param fromSequence the first sequence number to check, inclusive
+     * @param toSequence   the last sequence number to check, inclusive
+     * @return the verification result — valid, or the reason it is not
+     */
+    private VerificationResult verifyChain(UUID clientId, long fromSequence, long toSequence) {
         if (clientId == null) {
             throw new IllegalArgumentException("the tenant id must not be null");
         }

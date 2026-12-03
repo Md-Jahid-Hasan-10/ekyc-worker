@@ -53,6 +53,35 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!--
+            The Prometheus registry — task 9.13.
+
+            This does NOT give the worker an HTTP endpoint. The worker still has no
+            servlet stack and still exposes no HTTP port. What it does is make the
+            MeterRegistry Prometheus-shaped, so that the meters the platform registers
+            are named and labelled the way Prometheus expects.
+
+            WHY IT IS NEEDED WHEN THE METRICS LEAVE OVER JMX.
+
+            Micrometer's JMX bridge publishes every meter as an MBean whose name is
+            derived from the meter's own name and tags. A meter registered as
+            `ekyc.outbox.unpublished.rows` with a `topic` tag becomes an MBean with a
+            `topic` key property — and the JMX exporter turns those key properties
+            into Prometheus labels. Without a Prometheus registry the meters are
+            still published over JMX, but the JMX exporter's own naming rules are
+            what decide the metric names, and they do not know about the platform's
+            naming conventions.
+
+            With the registry present, the platform's metric names and tag keys are
+            the SAME on both deployables: the API serves them over HTTP from this
+            registry, and the worker serves them over JMX from it. One set of names
+            for the whole platform means a dashboard panel does not have to know
+            which side it is looking at.
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-security</artifactId>

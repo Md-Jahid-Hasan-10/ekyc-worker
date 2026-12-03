@@ -1,5 +1,7 @@
 package com.ekyc.worker.config;
 
+import com.ekyc.worker.observability.MetricsDeadLetterRecoverer;
+import com.ekyc.worker.observability.WorkerMetrics;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -14,6 +16,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.CommonErrorHandler;
 import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.listener.ConsumerRecordRecoverer;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.kafka.support.ExponentialBackOffWithMaxRetries;
@@ -213,6 +216,26 @@ public class DltErrorHandlerConfig {
     }
 
     /**
+     * The recoverer the error handler actually calls, with the metrics wrapped around it.
+     *
+     * <p><strong>WHY THIS IS A SEPARATE BEAN.</strong> The framework's
+     * {@link CommonErrorHandler} takes a {@link ConsumerRecordRecoverer}, and the
+     * {@link DeadLetterPublishingRecoverer} is one — but the thing the error handler is
+     * given has to be the wrapper, because that is where the metrics are recorded. It is
+     * the one place that knows a message has just become a dead letter.
+     *
+     * <p>The destination resolver — the {@code .dlt} naming contract — stays inside the
+     * {@link DeadLetterPublishingRecoverer}, where it is guarded by a test. This wrapper
+     * measures the recoverer; it does not reimplement any part of it.
+     */
+    @Bean
+    public ConsumerRecordRecoverer metricsDeadLetterRecoverer(
+            DeadLetterPublishingRecoverer recoverer, WorkerMetrics metrics) {
+        MetricsDeadLetterRecoverer wrapper = new MetricsDeadLetterRecoverer(recoverer, metrics);
+        return wrapper::recover;
+    }
+
+    /**
      * The error handler: retry a few times, then dead-letter.
      *
      * <p><strong>The backoff is three retries of 1s, 2s and 4s.</strong>
@@ -249,10 +272,11 @@ public class DltErrorHandlerConfig {
      * @return the error handler
      */
     @Bean
-    public CommonErrorHandler dltErrorHandler(DeadLetterPublishingRecoverer recoverer,
+    public CommonErrorHandler dltErrorHandler(
+            ConsumerRecordRecoverer metricsDeadLetterRecoverer,
             ExponentialBackOffWithMaxRetries backOff) {
 
-        DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, backOff);
+        DefaultErrorHandler errorHandler = new DefaultErrorHandler(metricsDeadLetterRecoverer, backOff);
 
         // A message that cannot be understood will not be understood on the next attempt
         // either. Retrying it only delays the inevitable, three times over.
