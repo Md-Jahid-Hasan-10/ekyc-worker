@@ -148,6 +148,86 @@ class WorkerPropertiesBindingTest {
                 .isEqualTo("screening/mock-screening.yml");
     }
 
+    @Test
+    @DisplayName("the notification service role binds from application.yml")
+    void theNotificationServiceRoleBinds() {
+        // THE RAW VALUE AT THE YAML KEY PATH, for the reason given above: binding the
+        // OBJECT would pass on the class's hard-coded default even if the YAML key were
+        // misspelled, and the operator's setting would be silently ignored.
+        String rawUsername = binder()
+                .bind("ekyc.datasources.notification-service-username", String.class)
+                .orElseThrow(() -> new AssertionError(
+                        "application.yml does not define "
+                                + "ekyc.datasources.notification-service-username"));
+
+        assertThat(rawUsername)
+                .as("the notification service role must come from application.yml — the "
+                        + "notification schema is owned by ekyc_notification_app, and the "
+                        + "service role is the narrower one that may INSERT and SELECT "
+                        + "and nothing else")
+                .isEqualTo("ekyc_notification_service");
+
+        String rawPassword = binder()
+                .bind("ekyc.datasources.notification-service-password", String.class)
+                .orElseThrow(() -> new AssertionError(
+                        "application.yml does not define "
+                                + "ekyc.datasources.notification-service-password"));
+
+        assertThat(rawPassword)
+                .as("the notification service role's password must bind too — a missing "
+                        + "key here would leave the pool unable to authenticate, and the "
+                        + "notification would fail at the first query rather than at "
+                        + "startup")
+                .isEqualTo("ekyc_local_dev");
+    }
+
+    @Test
+    @DisplayName("the notification providers bind from application.yml")
+    void theNotificationProvidersBind() {
+        String rawEmailProvider = binder()
+                .bind("ekyc.notification.provider-email", String.class)
+                .orElseThrow(() -> new AssertionError(
+                        "application.yml does not define ekyc.notification.provider-email"));
+
+        assertThat(rawEmailProvider)
+                .as("which email engine this deployment uses must come from "
+                        + "application.yml — it is the switch between a test provider and "
+                        + "a real one, and a misspelled key would silently fall back to "
+                        + "the mock")
+                .isEqualTo("mock-notification");
+
+        String rawSmsProvider = binder()
+                .bind("ekyc.notification.provider-sms", String.class)
+                .orElseThrow(() -> new AssertionError(
+                        "application.yml does not define ekyc.notification.provider-sms"));
+
+        assertThat(rawSmsProvider)
+                .as("the SMS provider must bind too — the resume link goes out by SMS, and "
+                        + "a missing key here would leave the module unable to send it")
+                .isEqualTo("mock-notification");
+    }
+
+    @Test
+    @DisplayName("the notification provider and the service role are READ SEPARATELY")
+    void theNotificationProviderAndTheServiceRoleAreReadSeparately() {
+        // THE TWO SETTINGS ARE NOT THE SAME SETTING, AND THIS IS THE POINT.
+        //
+        // The provider is WHICH ENGINE sends the message; the role is WHICH DATABASE
+        // ROLE records that it did. They are different concerns with different owners
+        // — the engine is the bank's vendor integration and the role is the bank's
+        // database access — and binding them to one key would mean changing one
+        // silently changed the other.
+        SchemaDataSourceProperties bound = binder()
+                .bind("ekyc.datasources", SchemaDataSourceProperties.class).get();
+
+        assertThat(bound.getNotificationServiceUsername())
+                .as("the notification service role is a DATABASE role, and it must not be "
+                        + "the provider's name — the provider is an engine and the role is "
+                        + "a grant")
+                .isNotEqualTo("mock-notification")
+                .isNotEqualTo(bound.getNotificationServicePassword());
+    }
+
     /**
      * Binds the real {@code application.yml}, exactly as Spring does at startup.
      *

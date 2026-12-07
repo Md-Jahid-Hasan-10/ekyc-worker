@@ -742,4 +742,107 @@ public class SchemaDataSourceConfig {
             AuditHashChain auditHashChain) {
         return new AuditService(jdbc, auditHashChain);
     }
+
+    // -------------------------------------------------------------------------
+    //  The NOTIFICATION SERVICE (worker task 9.6).
+    //
+    //  WHY IT NEEDS ITS OWN ROLE. Administering a table and sending a customer's
+    //  message are different powers. The `notification:` entry below owns the schema;
+    //  the service role runs the notification and records it. A role that could do both
+    //  on its own initiative could send a customer's KYC decision AND rewrite the record
+    //  that it was sent — and a notification log that can be quietly altered is not
+    //  evidence that the customer was told.
+    //
+    //  WHY IT NEEDS THE AUDIT SCHEMA TOO. The notification and its audit event must
+    //  commit together, and Spring binds a transaction's connection by DataSource
+    //  INSTANCE — so two pools would mean two connections and two commits. The role
+    //  holds USAGE on both schemas.
+    //
+    //  The role is created in ekyc-platform-infra/init/02-worker-roles.sql, and its
+    //  table-level grants are in the worker's
+    //  notification/V1__create_notification_log.sql and
+    //  audit/V7__grant_notification_service_audit.sql.
+    // -------------------------------------------------------------------------
+
+    /**
+     * The NOTIFICATION SERVICE's DataSource.
+     *
+     * <p>Distinct from the per-schema {@code notificationJdbcTemplate}, which runs as
+     * {@code ekyc_notification_app} and owns the schema. The service role is the
+     * narrower one: it writes notification log rows and reads them back, and it may not
+     * administer anything.
+     */
+    @Bean
+    public DataSource notificationServiceDataSource(SchemaDataSourceProperties properties) {
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setPoolName("ekyc-worker-notification-service-pool");
+        dataSource.setJdbcUrl(properties.getUrl());
+        dataSource.setUsername(properties.getNotificationServiceUsername());
+        dataSource.setPassword(properties.getNotificationServicePassword());
+        dataSource.setMaximumPoolSize(properties.getMaximumPoolSize());
+        dataSource.setMinimumIdle(properties.getMinimumIdle());
+        dataSource.setConnectionTimeout(properties.getConnectionTimeoutMs());
+        dataSource.setSchema("notification");
+        return dataSource;
+    }
+
+    /**
+     * The transaction manager over the NOTIFICATION SERVICE's DataSource.
+     *
+     * <p>Built over the SAME DataSource instance the templates use — Spring keys the
+     * thread-bound connection by DataSource instance, so a transaction manager over a
+     * different instance would put the notification log row and its audit event on two
+     * separate connections.
+     */
+    @Bean
+    public PlatformTransactionManager notificationServiceTransactionManager(
+            @Qualifier("notificationServiceDataSource") DataSource notificationServiceDataSource) {
+        return new DataSourceTransactionManager(notificationServiceDataSource);
+    }
+
+    /**
+     * The NOTIFICATION SERVICE's {@link JdbcTemplate}, over the service's DataSource.
+     */
+    @Bean
+    public JdbcTemplate notificationServiceJdbcTemplate(
+            @Qualifier("notificationServiceDataSource") DataSource notificationServiceDataSource) {
+        return new JdbcTemplate(notificationServiceDataSource);
+    }
+
+    /**
+     * The transaction template the notification service records its sends in.
+     */
+    @Bean
+    public TransactionTemplate notificationServiceTransactionTemplate(
+            @Qualifier("notificationServiceTransactionManager")
+                    PlatformTransactionManager notificationServiceTransactionManager) {
+        return new TransactionTemplate(notificationServiceTransactionManager);
+    }
+
+    /**
+     * The tenant-context helper the notification service uses.
+     *
+     * <p>Over the notification service's DataSource, so the {@code set_config} it runs
+     * lands on the transaction's own connection — the one the RLS policy governs.
+     */
+    @Bean
+    public TenantContext notificationServiceTenantContext(
+            @Qualifier("notificationServiceJdbcTemplate") JdbcTemplate jdbc) {
+        return new TenantContext(jdbc);
+    }
+
+    /**
+     * The NOTIFICATION SERVICE's audit writer.
+     *
+     * <p>A SECOND instance of the same port, over the notification service's OWN pool.
+     * The consumer's writer is over a different pool, and using it here would put the
+     * notification log row's audit event on a DIFFERENT CONNECTION from the row itself —
+     * with its own commit, and its own rollback.
+     */
+    @Bean
+    public AuditEventWriter notificationServiceAuditWriter(
+            @Qualifier("notificationServiceJdbcTemplate") JdbcTemplate jdbc,
+            AuditHashChain auditHashChain) {
+        return new AuditService(jdbc, auditHashChain);
+    }
 }

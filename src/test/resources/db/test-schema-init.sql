@@ -241,6 +241,34 @@ CREATE ROLE ekyc_notification_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NO
 CREATE SCHEMA notification AUTHORIZATION ekyc_notification_app;
 GRANT USAGE ON SCHEMA notification TO ekyc_notification_app;
 
+-- The NOTIFICATION SERVICE role (worker task 9.6). It sends the customer's message and
+-- records that it did.
+--
+-- WHY A SEPARATE ROLE FROM ekyc_notification_app. Administering a table and sending a
+-- customer's message are different powers. A role that could both on its own initiative
+-- could send a customer's KYC decision AND rewrite the record that it was sent — and a
+-- notification log that can be quietly altered is not evidence that the customer was
+-- told.
+--
+-- TWO SCHEMAS, BECAUSE THE NOTIFICATION AND ITS AUDIT EVENT MUST COMMIT TOGETHER. The
+-- notification service writes to notification.notification_log AND to audit.audit_events,
+-- and a recorded notification with no audit event is a record nobody can see was made.
+-- Two DataSources would mean two connections and two commits, because Spring binds a
+-- transaction's connection by DataSource INSTANCE.
+--
+-- The table-level grants are in the worker's notification/V1__create_notification_log.sql
+-- and in the audit schema's own migration (audit/V7), because a GRANT on a table that
+-- does not exist yet fails and this script runs BEFORE Flyway creates the tables.
+--
+-- NO UPDATE, NO DELETE, NO DDL. The notification log stays append-only, and so does the
+-- audit trail.
+CREATE ROLE ekyc_notification_service LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA notification TO ekyc_notification_service;
+
+-- AND ON THE AUDIT SCHEMA — that grant is BELOW, immediately after the audit schema is
+-- created, because a GRANT on a schema that does not exist yet fails.
+
 CREATE ROLE ekyc_webhook_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA webhook AUTHORIZATION ekyc_webhook_app;
@@ -307,6 +335,18 @@ GRANT USAGE ON SCHEMA ocr TO ekyc_risk_service;
 -- schema's own migration (audit/V6), because a GRANT on a table that does not exist yet
 -- fails and this script runs BEFORE Flyway creates it.
 GRANT USAGE ON SCHEMA audit TO ekyc_screening_service;
+
+-- The NOTIFICATION SERVICE's right on the audit schema (worker task 9.6).
+--
+-- The notification service writes to notification.notification_log AND to
+-- audit.audit_events, and those two writes must commit in ONE transaction — for the
+-- same reason the correction path, the risk path and the screening path do. See the
+-- role's explanation above.
+--
+-- The table-level grant (INSERT on audit.audit_events, and no DELETE) is in the AUDIT
+-- schema's own migration (audit/V7), because a GRANT on a table that does not exist yet
+-- fails and this script runs BEFORE Flyway creates it.
+GRANT USAGE ON SCHEMA audit TO ekyc_notification_service;
 
 CREATE ROLE ekyc_branch_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;

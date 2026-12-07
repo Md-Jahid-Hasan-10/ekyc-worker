@@ -317,6 +317,41 @@ public class SchemaDataSourceProperties {
      */
     private String screeningServicePassword = "ekyc_local_dev";
 
+    /**
+     * The username of the NOTIFICATION SERVICE role — the one that may send a customer's
+     * message and record that it did.
+     *
+     * <p><strong>WHY THIS ROLE EXISTS SEPARATELY FROM {@code ekyc_notification_app}.</strong>
+     * The same reason it exists separately in the risk, screening, OCR and document
+     * modules: ADMINISTERING A TABLE AND SENDING A CUSTOMER'S MESSAGE ARE DIFFERENT
+     * POWERS. The {@code ekyc_notification_app} role owns the schema; the service role
+     * writes notification log rows and reads them back, and it may not administer
+     * anything.
+     *
+     * <p>The failure it prevents is specific: a role that could both send a customer's KYC
+     * decision AND rewrite the record that it was sent could quietly edit the evidence
+     * that the customer was told — and a notification log that can be quietly altered is
+     * not evidence that the customer was told.
+     *
+     * <p><strong>WHY IT NEEDS RIGHTS ON TWO SCHEMAS.</strong> The notification log row and
+     * its audit event must commit TOGETHER — two DataSources would mean two connections
+     * and two commits, because Spring binds a transaction's connection by DataSource
+     * INSTANCE. The same constraint the risk, OCR and screening paths already live with.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql}; its
+     * table-level grants are in the worker's
+     * {@code notification/V1__create_notification_log.sql} and
+     * {@code audit/V7__grant_notification_service_audit.sql}.
+     */
+    private String notificationServiceUsername = "ekyc_notification_service";
+
+    /**
+     * The password of the notification service role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String notificationServicePassword = "ekyc_local_dev";
+
     public String getUrl() {
         return url;
     }
@@ -553,6 +588,43 @@ public class SchemaDataSourceProperties {
      */
     public void setScreeningServicePassword(String screeningServicePassword) {
         this.screeningServicePassword = screeningServicePassword;
+    }
+
+    /**
+     * Returns the NOTIFICATION SERVICE role's username — the one that may send a
+     * customer's message and record it.
+     *
+     * @return the username
+     */
+    public String getNotificationServiceUsername() {
+        return notificationServiceUsername;
+    }
+
+    /**
+     * Sets the NOTIFICATION SERVICE role's username.
+     *
+     * @param notificationServiceUsername the username
+     */
+    public void setNotificationServiceUsername(String notificationServiceUsername) {
+        this.notificationServiceUsername = notificationServiceUsername;
+    }
+
+    /**
+     * Returns the NOTIFICATION SERVICE role's password.
+     *
+     * @return the password
+     */
+    public String getNotificationServicePassword() {
+        return notificationServicePassword;
+    }
+
+    /**
+     * Sets the NOTIFICATION SERVICE role's password.
+     *
+     * @param notificationServicePassword the password
+     */
+    public void setNotificationServicePassword(String notificationServicePassword) {
+        this.notificationServicePassword = notificationServicePassword;
     }
 
     /**

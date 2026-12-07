@@ -260,6 +260,29 @@ ekyc:
     screening-service-username: ${EKYC_DB_USER_SCREENING_SERVICE:ekyc_screening_service}
     screening-service-password: ${EKYC_DB_PASSWORD_SCREENING_SERVICE:ekyc_local_dev}
 
+    # The NOTIFICATION SERVICE's role (worker task 9.6).
+    #
+    # A separate role from the `notification:` entry above, for the same reason the
+    # document, OCR, risk and screening services have their own: ADMINISTERING A TABLE
+    # AND SENDING A CUSTOMER'S MESSAGE ARE DIFFERENT POWERS. The `notification:` role
+    # owns the schema; the service role sends the message and records it.
+    #
+    # The failure it prevents is specific: a role that could both send a customer's KYC
+    # decision AND rewrite the record that it was sent could quietly edit the evidence
+    # that the customer was told — and a notification log that can be quietly altered is
+    # not evidence that the customer was told.
+    #
+    # The notification path writes to TWO schemas — `notification` (the log) and
+    # `audit` (the audit event) — and those writes must commit TOGETHER. One Postgres
+    # connection CAN span both schemas, but one Spring transaction cannot span two
+    # DataSources. So there is one pool and one role, holding rights on both schemas.
+    #
+    # The role is narrow: USAGE on both schemas; SELECT and INSERT on the notification
+    # log and on audit.audit_events; and NOTHING else — no UPDATE, no DELETE, no DDL.
+    # The notification log stays append-only, and so does the audit trail.
+    notification-service-username: ${EKYC_DB_USER_NOTIFICATION_SERVICE:ekyc_notification_service}
+    notification-service-password: ${EKYC_DB_PASSWORD_NOTIFICATION_SERVICE:ekyc_local_dev}
+
   # ---------------------------------------------------------------------------
   # The audit retention job's schedule.
   #
@@ -397,6 +420,35 @@ ekyc:
     # The classpath resource holding the mock provider's test map. Only used by the
     # mock provider.
     mock-resource: ${EKYC_SCREENING_MOCK_RESOURCE:screening/mock-screening.yml}
+
+  # ---------------------------------------------------------------------------
+  # The notification module (worker task 9.6).
+  #
+  # WHICH PROVIDER EACH CHANNEL USES. The only values today are `mock-notification`,
+  # and the mock is NOT production-ready.
+  #
+  # And the `prod` profile REFUSES TO START with it, because a notification the mock
+  # recorded as sent would be a receipt for a message nobody delivered — and the bank
+  # would hold evidence that it told its customer, produced by a test double. The
+  # guard reads the provider OBJECT — the engine that will actually run — rather than
+  # the configured NAME, because the gap between those two is exactly where R15 lives.
+  #
+  # An UNRECOGNISED value is a startup failure, not a silent fallback: a misspelled
+  # property that quietly fell back to the mock would leave a bank holding a log of
+  # customer messages that nobody sent.
+  #
+  # THE TWO CHANNELS ARE SEPARATE PROPERTIES because the real email provider and the
+  # real SMS provider land at DIFFERENT times — task 10.4 wires both, but the SMS
+  # gateway contract is business-owned and may be late (open item #5). A single
+  # property would force the email provider to wait for the SMS contract.
+  # ---------------------------------------------------------------------------
+  notification:
+    provider-email: ${EKYC_EMAIL_PROVIDER:mock-notification}
+    provider-sms: ${EKYC_SMS_PROVIDER:mock-notification}
+
+    # The classpath resource holding the template set. Only used when the templates
+    # are loaded from a resource rather than from the compiled-in built-in set.
+    templates-resource: ${EKYC_NOTIFICATION_TEMPLATES_RESOURCE:notification/templates.yml}
 
   # ---------------------------------------------------------------------------
   # The outbox publisher's poll interval.
