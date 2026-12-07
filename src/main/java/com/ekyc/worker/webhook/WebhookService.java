@@ -67,9 +67,27 @@ public class WebhookService {
 
     /**
      * The read of a delivery by its event id.
+     *
+     * <p><strong>IT SELECTS ONE COLUMN, AND THAT IS THE WHOLE POINT.</strong> The result is
+     * mapped by {@code queryForList(..., UUID.class)}, which is a
+     * {@code SingleColumnRowMapper} — it reads the FIRST column of each row and ignores the
+     * rest, and throws {@code IncorrectResultSetColumnCountException: Incorrect column count:
+     * expected 1, actual 4} when the statement returns more than one.
+     *
+     * <p>It used to select four — {@code id, status, attempt_count, endpoint_url} — so the
+     * read threw on <em>every</em> call, and the service's redelivery-detection path had
+     * never run. The three extra columns were never read by anything: the only caller of
+     * this statement wants the delivery's id and nothing else, and the delivery's own
+     * status and attempt count are read by the retry job, which has its own statement.
+     *
+     * <p><strong>THE LESSON, WHICH IS THE SAME ONE THE {@code ON CONFLICT} DEFECT TAUGHT.</strong>
+     * A statement that names columns nobody reads is not harmless — it is a statement whose
+     * SHAPE is part of the contract with its mapper, and the shape was wrong in a way that
+     * only a caller could see. **A read that selects more than it maps is a defect the
+     * compiler cannot catch and a schema test cannot see.**
      */
     private static final String SELECT_DELIVERY_SQL = """
-            SELECT id, status, attempt_count, endpoint_url
+            SELECT id
             FROM webhook.webhook_deliveries
             WHERE client_id = ? AND event_id = ?
             """;
