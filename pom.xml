@@ -56,6 +56,20 @@
         <jna.version>5.19.1</jna.version>
 
         <!--
+            AWS SDK v2, pinned, for the Rekognition provider (worker task 10.3).
+
+            PINNED for the same reason Tess4J and JNA are pinned: the SDK's minor
+            versions occasionally shift DEFAULT RETRY BEHAVIOUR and the semantics of
+            `apiCallTimeout`, and a build that silently changed either would change
+            how many times the worker calls a paid API and how long a customer waits.
+            A retry policy that quietly doubles is a cost-control failure as much as
+            a latency one.
+
+            2.60.0 is the current release (published 2026-12-05).
+        -->
+        <awssdk.version>2.60.0</awssdk.version>
+
+        <!--
             Apache Commons Text, for the Jaro-Winkler similarity the name matcher
             scores with.
 
@@ -204,6 +218,119 @@
             <groupId>net.java.dev.jna</groupId>
             <artifactId>jna</artifactId>
             <version>${jna.version}</version>
+            <optional>true</optional>
+        </dependency>
+
+        <!--
+            AWS SDK v2, for the Rekognition provider (worker task 10.3).
+
+            THIS IS THE WORKER'S FIRST `software.amazon.*` DEPENDENCY, and it makes the
+            worker's AWS interaction style INCONSISTENT: `AwsKmsKeyManagement` and
+            `S3DocumentStorage` both talk to AWS BY HAND — SigV4 with `HmacSHA256` and
+            `SecretKeySpec`, over `java.net.http.HttpClient`.
+
+            The inconsistency is deliberate, and the reason is that Rekognition has two
+            requirements the hand-rolled clients do not have:
+
+            (1) THE INSTANCE-ROLE CREDENTIAL CHAIN. MASTER.md task 10.3 says "the
+                credentials come from the environment OR THE INSTANCE ROLE". The SDK's
+                `DefaultCredentialsProvider` resolves env vars, system properties, a
+                web-identity token (EKS/IRSA), the EC2 instance profile, ECS container
+                credentials and `~/.aws/credentials` — the last of which is OUTSIDE the
+                repository, satisfying "NEVER from a file in the repo". Hand-rolling that
+                means implementing IMDSv2, which is security-sensitive code with a subtle
+                failure mode (token expiry, hop limit, IMDS disabled) and an
+                SSRF-shaped blast radius.
+
+            (2) A TYPED ERROR TAXONOMY. The same task demands that throttling, a
+                transient error and a malformed response EACH map to a specific
+                failure, "not a generic failure". `ThrottlingException`,
+                `LimitExceededException`, `InvalidImageFormatException` and
+                `ImageTooLargeException` are distinct Java types. Hand-rolled, they
+                must be parsed out of the `__type` in an error body — and a MIS-PARSED
+                error type records a throttling failure as a malformed response, which
+                is precisely the bug the requirement exists to prevent.
+
+            The hand-rolled KMS and S3 clients were written when the alternative was a
+            30 MB dependency for FOUR operations. Rekognition is three operations but
+            brings requirements the other two do not have, and the dependency is
+            justified by the NEW requirements rather than by the operation count.
+
+            Migrating KMS and S3 to the SDK is a SEPARATE task and is NOT done here.
+        -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>rekognition</artifactId>
+            <version>${awssdk.version}</version>
+            <optional>true</optional>
+            <exclusions>
+                <!--
+                    The SDK's protocol layer declares BOTH of its alternative HTTP
+                    transports as runtime dependencies: the Apache HttpClient adapter
+                    and the Netty adapter. Neither is used here — the transport is
+                    `url-connection-client`, declared explicitly below.
+
+                    Excluding them is not an optimisation. The SDK picks its transport
+                    by SERVICE LOADER at runtime, and having two more on the classpath
+                    means the choice depends on classpath ORDER rather than on
+                    configuration — so a deployment could silently run on a different
+                    transport than the one this module was tested against, with nothing
+                    failing. One transport on the classpath is one transport that runs.
+                -->
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>apache5-client</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>netty-nio-client</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
+        <!--
+            The AWS SDK's credential chain and its region type, declared EXPLICITLY
+            rather than relied on transitively, because `RekognitionClient` imports
+            `software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider` and
+            `software.amazon.awssdk.regions.Region` directly. Relying on a transitive
+            dependency for a type you import is how a build breaks on the next
+            upstream bump — the same rule the JNA dependency above states.
+        -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>auth</artifactId>
+            <version>${awssdk.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>regions</artifactId>
+            <version>${awssdk.version}</version>
+            <optional>true</optional>
+        </dependency>
+
+        <!--
+            The SDK's HTTP transport, declared EXPLICITLY, and the ONLY one on the
+            classpath.
+
+            The SDK's protocol layer declares two alternative transports as runtime
+            dependencies — the Apache HttpClient adapter and the Netty adapter —
+            and they are EXCLUDED on the `rekognition` dependency above. What is
+            declared here is a thin adapter over `java.net.http`, which is the
+            transport the rest of this worker already uses (`AwsKmsKeyManagement`,
+            `S3DocumentStorage`).
+
+            The exclusions and this declaration are a PAIR. The SDK picks its
+            transport by service loader at runtime, so a classpath carrying three
+            transports picks by classpath ORDER rather than by configuration — and a
+            deployment could then run on a transport nothing was tested against,
+            with nothing failing. One transport on the classpath is one transport
+            that runs.
+        -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>url-connection-client</artifactId>
+            <version>${awssdk.version}</version>
             <optional>true</optional>
         </dependency>
 

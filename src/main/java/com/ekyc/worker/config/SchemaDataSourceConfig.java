@@ -910,6 +910,120 @@ public class SchemaDataSourceConfig {
     }
 
     // -------------------------------------------------------------------------
+    //  The FACE SERVICE (worker task 10.3).
+    //
+    //  WHY IT NEEDS ITS OWN ROLE. Administering a table and writing a record into it
+    //  are different powers. The `face:` entry owns the schema; the service role runs
+    //  the assessment and records it. A role that could do both on its own initiative
+    //  could record a liveness verdict AND rewrite the record of it — and a biometric
+    //  result about a named person is a regulatory statement, so a result that can be
+    //  quietly altered is not a result.
+    //
+    //  WHY IT NEEDS THE AUDIT SCHEMA TOO. The face result and its audit event must
+    //  commit together, and Spring binds a transaction's connection by DataSource
+    //  INSTANCE — so two pools would mean two connections and two commits. The role
+    //  holds USAGE on both schemas.
+    //
+    //  The same shape as the risk and screening modules' wiring: ONE pool for the
+    //  service role, holding rights on the face schema AND the audit schema.
+    // -------------------------------------------------------------------------
+
+    /**
+     * The FACE SERVICE's DataSource.
+     *
+     * <p><strong>WHY IT IS A SEPARATE POOL FROM THE PER-SCHEMA ONE.</strong> The
+     * per-schema {@code faceJdbcTemplate} runs as {@code ekyc_face_app}, which OWNS the
+     * face schema and administers its tables. The service role is the narrower one: it
+     * may write a liveness or face-match result and read it back, and it may not
+     * administer anything. A component that wants to WRITE a result asks for
+     * {@code faceServiceJdbcTemplate}; one that wants to read the catalogue asks for
+     * the per-schema template.
+     *
+     * <p><strong>AND WHY IT NEEDS THE AUDIT SCHEMA TOO.</strong> The face result and its
+     * audit event must commit together, and Spring binds a transaction's connection by
+     * DataSource INSTANCE — so two pools would mean two connections and two commits.
+     * The role holds USAGE on both schemas.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql},
+     * and its table-level grants are in the worker's
+     * {@code face/V1__create_face_tables.sql} and
+     * {@code audit/V9__grant_face_service_audit.sql}.
+     */
+    @Bean
+    public DataSource faceServiceDataSource(SchemaDataSourceProperties properties) {
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setPoolName("ekyc-worker-face-service-pool");
+        dataSource.setJdbcUrl(properties.getUrl());
+        dataSource.setUsername(properties.getFaceServiceUsername());
+        dataSource.setPassword(properties.getFaceServicePassword());
+        dataSource.setMaximumPoolSize(properties.getMaximumPoolSize());
+        dataSource.setMinimumIdle(properties.getMinimumIdle());
+        dataSource.setConnectionTimeout(properties.getConnectionTimeoutMs());
+        dataSource.setSchema("face");
+        return dataSource;
+    }
+
+    /**
+     * The transaction manager over the FACE SERVICE's DataSource.
+     *
+     * <p>Built over the SAME DataSource instance the templates use — Spring keys the
+     * thread-bound connection by DataSource instance, so a transaction manager over a
+     * different instance would put the face result and its audit event on two separate
+     * connections.
+     */
+    @Bean
+    public PlatformTransactionManager faceServiceTransactionManager(
+            @Qualifier("faceServiceDataSource") DataSource faceServiceDataSource) {
+        return new DataSourceTransactionManager(faceServiceDataSource);
+    }
+
+    /**
+     * The FACE SERVICE's {@link JdbcTemplate}, over the service's DataSource.
+     */
+    @Bean
+    public JdbcTemplate faceServiceJdbcTemplate(
+            @Qualifier("faceServiceDataSource") DataSource faceServiceDataSource) {
+        return new JdbcTemplate(faceServiceDataSource);
+    }
+
+    /**
+     * The transaction template the face service runs its assessments in.
+     */
+    @Bean
+    public TransactionTemplate faceServiceTransactionTemplate(
+            @Qualifier("faceServiceTransactionManager")
+                    PlatformTransactionManager faceServiceTransactionManager) {
+        return new TransactionTemplate(faceServiceTransactionManager);
+    }
+
+    /**
+     * The tenant-context helper the face service uses.
+     *
+     * <p>Over the face service's DataSource, so the {@code set_config} it runs lands on
+     * the transaction's own connection — the one the RLS policy governs.
+     */
+    @Bean
+    public TenantContext faceServiceTenantContext(
+            @Qualifier("faceServiceJdbcTemplate") JdbcTemplate jdbc) {
+        return new TenantContext(jdbc);
+    }
+
+    /**
+     * The FACE SERVICE's audit writer.
+     *
+     * <p>A SECOND instance of the same port, over the face service's OWN pool. The
+     * audit consumer's writer is over a different pool, and using it here would put the
+     * face result's audit event on a DIFFERENT CONNECTION from the result itself — with
+     * its own commit, and its own rollback.
+     */
+    @Bean
+    public AuditEventWriter faceServiceAuditWriter(
+            @Qualifier("faceServiceJdbcTemplate") JdbcTemplate jdbc,
+            AuditHashChain auditHashChain) {
+        return new AuditService(jdbc, auditHashChain);
+    }
+
+    // -------------------------------------------------------------------------
     //  The NOTIFICATION SERVICE (worker task 9.6).
     //
     //  WHY IT NEEDS ITS OWN ROLE. Administering a table and sending a customer's

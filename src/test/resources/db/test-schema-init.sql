@@ -224,6 +224,38 @@ CREATE ROLE ekyc_face_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
 CREATE SCHEMA face AUTHORIZATION ekyc_face_app;
 GRANT USAGE ON SCHEMA face TO ekyc_face_app;
 
+-- The FACE SERVICE role (worker task 10.3). It assesses liveness, compares faces and
+-- records the results.
+--
+-- WHY A SEPARATE ROLE FROM ekyc_face_app. The role that administers the tables is not
+-- the role the running service uses. Splitting them means a compromise of the service
+-- role does not hand over the ability to re-grant or re-own the schema.
+--
+-- AND WHY IT IS SHARPER THAN THE OTHER MODULES. A screening result is a regulatory
+-- statement about a named person's NAME. A liveness or face-match result is a
+-- regulatory statement about a named person's FACE. A role that could rewrite a
+-- biometric result could make the bank's evidence of its own identity verification say
+-- something else — so the rows are APPEND-ONLY: SELECT and INSERT, never UPDATE,
+-- never DELETE.
+--
+-- TWO SCHEMAS, BECAUSE THE RESULT AND ITS AUDIT EVENT MUST COMMIT TOGETHER. The face
+-- service writes to face.liveness_results and face.face_match_results AND to
+-- audit.audit_events, and a stored liveness verdict with no audit event is a verdict
+-- nobody can show was made. Two DataSources would mean two connections and two
+-- commits, because Spring binds a transaction's connection by DataSource INSTANCE.
+--
+-- The table-level grants are in the worker's face/V1__create_face_tables.sql and in
+-- the audit schema's own migration (audit/V9), because a GRANT on a table that does not
+-- exist yet fails and this script runs BEFORE Flyway creates the tables.
+CREATE ROLE ekyc_face_service LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA face TO ekyc_face_service;
+
+-- AND ON THE AUDIT SCHEMA — for the same reason the risk service and the screening
+-- service have it: the face result and its audit event must commit together. That
+-- grant is BELOW, immediately after the audit schema is created, because a GRANT on a
+-- schema that does not exist yet fails.
+
 CREATE ROLE ekyc_screening_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA screening AUTHORIZATION ekyc_screening_app;
@@ -506,6 +538,23 @@ GRANT USAGE ON SCHEMA ocr TO ekyc_risk_service;
 -- schema's own migration (audit/V6), because a GRANT on a table that does not exist yet
 -- fails and this script runs BEFORE Flyway creates it.
 GRANT USAGE ON SCHEMA audit TO ekyc_screening_service;
+
+-- The FACE SERVICE's right on the audit schema (worker task 10.3).
+--
+-- The face service writes to face.liveness_results and face.face_match_results AND to
+-- audit.audit_events, and those two writes must commit in ONE transaction — for the
+-- same reason the correction path, the risk path and the screening path do. See the
+-- role's explanation above.
+--
+-- AND HERE THE MISSING AUDIT EVENT IS WORST. A liveness verdict with no audit event is
+-- a verdict the bank cannot demonstrate was ever made, and the bank's regulator will
+-- ask exactly that question about the one record that says "we checked this customer
+-- was really there".
+--
+-- The table-level grant (INSERT on audit.audit_events, and no DELETE) is in the AUDIT
+-- schema's own migration (audit/V9), because a GRANT on a table that does not exist yet
+-- fails and this script runs BEFORE Flyway creates it.
+GRANT USAGE ON SCHEMA audit TO ekyc_face_service;
 
 -- The NOTIFICATION SERVICE's right on the audit schema (worker task 9.6).
 --

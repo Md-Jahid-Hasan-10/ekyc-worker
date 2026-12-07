@@ -90,6 +90,57 @@ ekyc:
     provider: ${EKYC_SCREENING_PROVIDER}
 
   # ---------------------------------------------------------------------------
+  # The face module's providers (task 10.3).
+  #
+  # The REAL providers — and they are the values of `ekyc.providers.liveness.name`
+  # and `ekyc.providers.face-match.name`, so the two blocks above and here cannot
+  # drift apart. The face module's guard reads the provider OBJECT that will
+  # actually run, not these names, and refuses to start the prod profile with
+  # anything that is not production-ready — so a misspelling or a leftover mock here
+  # STOPS THE DEPLOYMENT rather than putting a mock liveness verdict in front of a
+  # bank.
+  #
+  # And this is where that matters most. A mocked liveness check is a fraud control
+  # that did not run, reported as a fraud control that passed. There is no symptom to
+  # detect it by: every check passes, every audit row is written, the session
+  # completes and looks completely healthy. The fiction is discovered by the bank, on
+  # a real customer, in production.
+  #
+  # There is NO default: if the variable is missing the worker fails to start,
+  # which is the correct outcome. It must not fall back to the mock.
+  #
+  # THE AWS CREDENTIALS ARE NOT HERE, and that is deliberate. They come from the
+  # environment or the instance role, through the AWS SDK's own credential chain. A
+  # checked-in credential — even a placeholder — is a checked-in credential, and a
+  # credential in a repository is a credential in every clone of it.
+  # ---------------------------------------------------------------------------
+  face:
+    liveness-provider: ${EKYC_LIVENESS_PROVIDER}
+    face-match-provider: ${EKYC_FACE_PROVIDER}
+
+    # The AWS region for FACE MATCH. Singapore by default — the closest AWS region to
+    # Bangladesh.
+    region: ${EKYC_AWS_REGION:ap-southeast-1}
+
+    # The AWS region for LIVENESS — a SEPARATE region, because AWS does not offer
+    # Rekognition Face Liveness in `ap-southeast-1`. The service is offered in
+    # exactly eight regions: us-east-1, us-west-2, eu-west-1, ap-south-1,
+    # ap-northeast-1, ap-southeast-5, ap-southeast-7 and sa-east-1.
+    #
+    # `ap-south-1` (Mumbai) is the default because it is the closest of the eight to
+    # Bangladesh. The worker refuses to start if the liveness region is not one of the
+    # eight, rather than failing at the first verification of a live customer.
+    liveness-region: ${EKYC_AWS_LIVENESS_REGION:ap-south-1}
+
+    # The bucket is where the liveness service writes its audit images, and it must
+    # be in the LIVENESS region — the one above, not the face-match region.
+    #
+    # There is NO default for the bucket: if the variable is missing the worker fails
+    # to start, which is the correct outcome. A missing bucket must not silently
+    # become a mock.
+    liveness-output-bucket: ${EKYC_AWS_LIVENESS_BUCKET}
+
+  # ---------------------------------------------------------------------------
   # The notification module's providers (task 9.6).
   #
   # The REAL providers — and they are the values of
