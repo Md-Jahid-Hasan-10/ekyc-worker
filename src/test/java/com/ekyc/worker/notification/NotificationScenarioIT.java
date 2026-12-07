@@ -27,26 +27,27 @@ import org.testcontainers.utility.MountableFile;
  * {@code notify_customer_on_decision} toggle genuinely silences us to the end user
  * without silencing the bank webhook.
  *
- * <p><strong>THIS TEST IS EXPECTED TO FAIL. IT IS NOT A BROKEN TEST.</strong>
+ * <p><strong>THIS TEST IS GREEN.</strong>
  *
- * <p>It is the acceptance test for MASTER.md task **9.6 (the notification module)**, opened
+ * <p>It was opened as the acceptance test for MASTER.md task **9.6 (the notification module)**,
  * against {@code ekyc-worker} as the task 9.15 brief requires:
  *
  * <blockquote>"if the root cause is in the other person's repo, open a PR against it with a
  * failing test that demonstrates the bug. Do NOT work around it."</blockquote>
  *
- * <p><strong>THE MECHANISM DOES NOT EXIST YET.</strong> There is no
- * {@code com.ekyc.worker.notification} package, no {@code NotificationProvider}, no
- * {@code NotificationService}, no {@code TemplateService}, and no
- * {@code notification.notification_log} table. The {@code notification} schema and the
- * {@code ekyc_notification_app} role exist; the module that uses them does not.
+ * <p>Task 9.6 has since built the mechanism it was waiting for: the
+ * {@code com.ekyc.worker.notification} package, the {@code NotificationProvider}, the
+ * {@code NotificationService}, the {@code TemplateService}, and the
+ * {@code notification.notification_log} table. The "expected to fail" note that stood here
+ * while the module did not exist is gone.
  *
- * <p><strong>WHY THIS TEST COMPILES AND FAILS AT RUNTIME.</strong> A test written against
- * {@code new NotificationService(...)} would not compile, and a compile error fails the whole
- * {@code test-compile} phase — reporting all 328 green unit tests as failing and saying
- * nothing about the notification module at all. **A broken build is not a demonstration of a
- * missing feature.** These tests are written against what must be TRUE, and they fail on the
- * missing relation, with a message that names exactly what 9.6 has to build.
+ * <p><strong>WHY THESE TESTS ASSERT THE CONTRACT RATHER THAN THE CLASSES.</strong> A test
+ * written against {@code new NotificationService(...)} would not compile, and a compile error
+ * fails the whole {@code test-compile} phase — reporting every green test as failing and
+ * saying nothing about the notification module at all. **A broken build is not a
+ * demonstration of a missing feature.** These tests are written against what must be TRUE,
+ * so a failure names exactly what is missing rather than drowning the suite in one build
+ * error.
  *
  * <p><strong>THE THREE ASSERTIONS, AND WHY EACH ONE IS THE ONE THAT MATTERS.</strong>
  *
@@ -73,11 +74,11 @@ import org.testcontainers.utility.MountableFile;
  *
  * <ul>
  *   <li><strong>The rendered message body.</strong> Task 9.6 says: *"Assert on the rendered
- *       message body, not on the object."* The rendered body is the product of a
- *       {@code TemplateService} that does not exist, so asserting it here would fail on the
- *       absence of a class rather than on a leak. **The leak assertion belongs in the module's
- *       own suite, where the template exists** — and it is specified in the PR body so it is
- *       not lost.
+ *       message body, not on the object."* The rendered body is the product of the
+ *       {@code TemplateService}, so asserting it here would test a class rather than the
+ *       database contract this file is about. **The leak assertion lives in the module's own
+ *       suite, where the template exists** — {@code TemplateServiceTest}, which asserts that a
+ *       reason code passed as a parameter is DROPPED rather than rendered.
  *   <li><strong>The toggle matrix itself.</strong> The switches live in the API's
  *       {@code client} schema — {@code client.client_compliance_policies} for
  *       {@code notify_customer_on_decision} and {@code client.notification_preferences} for
