@@ -88,6 +88,66 @@ class WorkerPropertiesBindingTest {
                 .isEqualTo(500L);
     }
 
+    @Test
+    @DisplayName("the screening service role binds from application.yml")
+    void theScreeningServiceRoleBinds() {
+        // THE RAW VALUE AT THE YAML KEY PATH, for the reason given above: binding the
+        // OBJECT would pass on the class's hard-coded default even if the YAML key were
+        // misspelled, and the operator's setting would be silently ignored.
+        String rawUsername = binder()
+                .bind("ekyc.datasources.screening-service-username", String.class)
+                .orElseThrow(() -> new AssertionError(
+                        "application.yml does not define "
+                                + "ekyc.datasources.screening-service-username"));
+
+        assertThat(rawUsername)
+                .as("the screening service role must come from application.yml — the "
+                        + "screening schema is owned by ekyc_screening_app, and the "
+                        + "service role is the narrower one that may INSERT and SELECT "
+                        + "and nothing else")
+                .isEqualTo("ekyc_screening_service");
+
+        String rawPassword = binder()
+                .bind("ekyc.datasources.screening-service-password", String.class)
+                .orElseThrow(() -> new AssertionError(
+                        "application.yml does not define "
+                                + "ekyc.datasources.screening-service-password"));
+
+        assertThat(rawPassword)
+                .as("the screening service role's password must bind too — a missing key "
+                        + "here would leave the pool unable to authenticate, and the "
+                        + "screening would fail at the first query rather than at "
+                        + "startup")
+                .isEqualTo("ekyc_local_dev");
+    }
+
+    @Test
+    @DisplayName("the screening provider binds from application.yml")
+    void theScreeningProviderBinds() {
+        String rawProvider = binder()
+                .bind("ekyc.screening.provider", String.class)
+                .orElseThrow(() -> new AssertionError(
+                        "application.yml does not define ekyc.screening.provider"));
+
+        assertThat(rawProvider)
+                .as("which screening engine this deployment uses must come from "
+                        + "application.yml — it is the switch between a test provider and "
+                        + "a real one, and a misspelled key would silently fall back to "
+                        + "the mock")
+                .isEqualTo("mock-screening");
+
+        String rawMockResource = binder()
+                .bind("ekyc.screening.mock-resource", String.class)
+                .orElseThrow(() -> new AssertionError(
+                        "application.yml does not define ekyc.screening.mock-resource"));
+
+        assertThat(rawMockResource)
+                .as("the mock provider's test map must bind — a missing key would leave "
+                        + "the provider reading nothing, and a provider that read "
+                        + "nothing reports every customer as CLEAR")
+                .isEqualTo("screening/mock-screening.yml");
+    }
+
     /**
      * Binds the real {@code application.yml}, exactly as Spring does at startup.
      *

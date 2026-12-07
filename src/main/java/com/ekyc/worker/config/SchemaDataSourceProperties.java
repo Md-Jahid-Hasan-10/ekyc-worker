@@ -284,6 +284,39 @@ public class SchemaDataSourceProperties {
      */
     private String riskServicePassword = "ekyc_local_dev";
 
+    /**
+     * The username of the SCREENING SERVICE role — the one that may screen a customer
+     * and record the screening and its matches.
+     *
+     * <p><strong>WHY THIS ROLE EXISTS SEPARATELY FROM {@code ekyc_screening_app}.</strong>
+     * The same reason it exists separately in the risk module: administering a table
+     * and writing a record into it are different powers. A role that could do both on
+     * its own initiative could record a screening AND rewrite the record of it — and a
+     * screening result is a regulatory statement about a named person. A result that
+     * can be quietly altered is not a result.
+     *
+     * <p>So {@code ekyc_screening_service} may INSERT screening requests and matches
+     * and READ them, and it may not UPDATE or DELETE either.
+     *
+     * <p><strong>WHY IT NEEDS RIGHTS ON TWO SCHEMAS.</strong> The screening request
+     * and its audit event must commit TOGETHER — two DataSources would mean two
+     * connections and two commits, because Spring binds a transaction's connection by
+     * DataSource INSTANCE. The same constraint the risk path already lives with.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql};
+     * its table-level grants are in the worker's
+     * {@code screening/V1__create_screening_tables.sql} and
+     * {@code audit/V6__grant_screening_service_audit.sql}.
+     */
+    private String screeningServiceUsername = "ekyc_screening_service";
+
+    /**
+     * The password of the screening service role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String screeningServicePassword = "ekyc_local_dev";
+
     public String getUrl() {
         return url;
     }
@@ -483,6 +516,43 @@ public class SchemaDataSourceProperties {
      */
     public void setRiskServicePassword(String riskServicePassword) {
         this.riskServicePassword = riskServicePassword;
+    }
+
+    /**
+     * Returns the SCREENING SERVICE role's username — the one that may screen a
+     * customer and record the screening.
+     *
+     * @return the username
+     */
+    public String getScreeningServiceUsername() {
+        return screeningServiceUsername;
+    }
+
+    /**
+     * Sets the SCREENING SERVICE role's username.
+     *
+     * @param screeningServiceUsername the username
+     */
+    public void setScreeningServiceUsername(String screeningServiceUsername) {
+        this.screeningServiceUsername = screeningServiceUsername;
+    }
+
+    /**
+     * Returns the SCREENING SERVICE role's password.
+     *
+     * @return the password
+     */
+    public String getScreeningServicePassword() {
+        return screeningServicePassword;
+    }
+
+    /**
+     * Sets the SCREENING SERVICE role's password.
+     *
+     * @param screeningServicePassword the password
+     */
+    public void setScreeningServicePassword(String screeningServicePassword) {
+        this.screeningServicePassword = screeningServicePassword;
     }
 
     /**

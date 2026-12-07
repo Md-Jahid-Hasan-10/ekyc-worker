@@ -73,6 +73,22 @@ ekyc:
   jwt:
     secret: ${EKYC_JWT_SECRET}
 
+  # ---------------------------------------------------------------------------
+  # The screening module's provider (task 9.5).
+  #
+  # The REAL provider — and it is the value of `ekyc.providers.screening.name`, so
+  # the two blocks above and here cannot drift apart. The screening module's guard
+  # reads the provider OBJECT that will actually run, not this name, and refuses to
+  # start the prod profile with anything that is not production-ready — so a
+  # misspelling or a leftover mock here stops the deployment rather than putting a
+  # mock screening in front of a bank.
+  #
+  # There is NO default: if the variable is missing the worker fails to start,
+  # which is the correct outcome. It must not fall back to the mock.
+  # ---------------------------------------------------------------------------
+  screening:
+    provider: ${EKYC_SCREENING_PROVIDER}
+
   # Restrictive CORS. The worker serves no HTTP, so this is declarative only —
   # but it is here so that the prod profile can never inherit the sandbox's
   # permissive '*' by omission.
