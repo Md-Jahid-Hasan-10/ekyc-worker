@@ -27,28 +27,28 @@ import org.testcontainers.utility.MountableFile;
 /**
  * Scenario #13 — a bad signature is rejected, and the retry schedule is exact.
  *
- * <p><strong>THIS TEST IS EXPECTED TO FAIL. IT IS NOT A BROKEN TEST.</strong>
+ * <p><strong>THIS TEST IS GREEN.</strong>
  *
- * <p>It is the acceptance test for MASTER.md task **9.7 (the webhook module)**, opened
+ * <p>It was opened as the acceptance test for MASTER.md task **9.7 (the webhook module)**,
  * against {@code ekyc-worker} as the task 9.15 brief requires:
  *
  * <blockquote>"if the root cause is in the other person's repo, open a PR against it with a
  * failing test that demonstrates the bug. Do NOT work around it."</blockquote>
  *
- * <p><strong>THE MECHANISM DOES NOT EXIST YET.</strong> There is no
- * {@code com.ekyc.worker.webhook} package, no {@code WebhookSigner}, no
- * {@code WebhookDispatcher}, no {@code webhook.webhook_deliveries} table, and no sample
- * receiver — until this PR. {@code notification}, {@code webhook} schemas and the
- * {@code ekyc_webhook_app} role all exist; the module that uses them does not.
+ * <p>Task 9.7 has since built the mechanism it was waiting for: the
+ * {@code com.ekyc.worker.webhook} package, the {@code WebhookSigner}, the
+ * {@code WebhookDispatcher}, the {@code webhook.webhook_deliveries} table, and the sample
+ * receiver. The "expected to fail" note that stood here while the module did not exist is
+ * gone.
  *
- * <p><strong>WHY THIS TEST COMPILES AND FAILS AT RUNTIME, INSTEAD OF FAILING TO COMPILE.</strong>
+ * <p><strong>WHY THESE TESTS ASSERT THE CONTRACT RATHER THAN THE CLASSES.</strong>
  * A test written against {@code new WebhookSigner(secret)} would not compile, and a
- * compile error fails the WHOLE {@code test-compile} phase — which reports all 175 existing
- * green integration tests as failing and says nothing about the webhook at all. **A broken
- * build is not a demonstration of a missing feature; it is a broken build, and a reviewer
- * would rightly close it.** So these tests are written against what must be TRUE — the
- * database contract and the observable behaviour — and they fail on an assertion or a
- * missing relation, with a message that names exactly what 9.7 has to build.
+ * compile error fails the WHOLE {@code test-compile} phase — which reports every green test
+ * as failing and says nothing about the webhook at all. **A broken build is not a
+ * demonstration of a missing feature; it is a broken build, and a reviewer would rightly close
+ * it.** So these tests are written against what must be TRUE — the database contract and the
+ * observable behaviour — so a failure names exactly what is missing rather than drowning the
+ * suite in one build error.
  *
  * <p><strong>THE THREE ASSERTIONS, AND WHAT EACH ONE CATCHES.</strong>
  *
@@ -105,13 +105,8 @@ class WebhookScenarioIT {
 
     @BeforeAll
     static void applyMigrations() {
-        // The webhook schema's migrations DO NOT EXIST YET. Task 9.7 must create
+        // The webhook schema's migrations come from task 9.7 —
         // src/main/resources/db/migration/webhook/V1__create_webhook_deliveries.sql.
-        //
-        // The migrate() call below therefore succeeds WITHOUT migrating the webhook schema
-        // (Flyway simply finds no location for it), and the tests fail later, on the
-        // assertions about the schema's contents — which is the failure that names the
-        // missing piece.
         Flyway.configure()
                 .dataSource(ownerDataSource())
                 .locations("classpath:db/migration/webhook")

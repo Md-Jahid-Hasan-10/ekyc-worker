@@ -25,26 +25,29 @@ import org.testcontainers.utility.MountableFile;
 /**
  * Scenario #16 — duplicate webhook deliveries are handled idempotently.
  *
- * <p><strong>THIS TEST IS EXPECTED TO FAIL. IT IS NOT A BROKEN TEST.</strong>
+ * <p><strong>BOTH HALVES OF #16 ARE GREEN.</strong> This file is the WEBHOOK DELIVERY half;
+ * the consumer half lives in {@code ConsumerDedupServiceIT}. Task 9.7 built the webhook
+ * module, so the "expected to fail" note that stood here while the module did not exist
+ * is gone.
  *
  * <p>Scenario #16 has **two halves**, and MASTER.md is explicit that both are required:
  *
  * <blockquote>"#16 tests BOTH the consumer dedup (a duplicate Kafka event is processed once)
  * and the webhook delivery dedup (the same verdict is delivered once)."</blockquote>
  *
- * <p><strong>THE CONSUMER HALF IS ALREADY DONE, AND PROVED.</strong>
+ * <p><strong>THE CONSUMER HALF IS DONE, AND PROVED.</strong>
  * {@code ConsumerDedupServiceIT} already asserts *"the same event delivered twice runs the
  * handler exactly once"*, with a barrier so the two deliveries genuinely race, and with a
  * rollback test proving the dedup row and the business work commit together. The
  * {@code shared.consumer_dedup} table is created in production by
  * {@code ekyc-api}'s {@code shared/V3__create_consumer_dedup.sql}, with RLS enabled and forced
- * and {@code INSERT, SELECT} granted to {@code ekyc_shared_app}. **That half of #16 is green
- * today, and this PR does not touch it.**
+ * and {@code INSERT, SELECT} granted to {@code ekyc_shared_app}.
  *
- * <p><strong>WHAT IS MISSING IS THE WEBHOOK DELIVERY HALF, AND IT NEEDS TASK 9.7.</strong>
- * There is no webhook module — no dispatcher, no {@code webhook.webhook_deliveries} table, no
- * {@code X-Event-Id} on the wire. **The same verdict must be delivered once**, even though the
- * platform's outbox delivers at-least-once and the bank's endpoint may also retry.
+ * <p><strong>THE WEBHOOK DELIVERY HALF IS THE ONE THIS FILE PROVES.</strong>
+ * Task 9.7 built the webhook module: the dispatcher, the
+ * {@code webhook.webhook_deliveries} table, and the {@code X-Event-Id} on the wire.
+ * **The same verdict must be delivered once**, even though the platform's outbox delivers
+ * at-least-once and the bank's endpoint may also retry.
  *
  * <p><strong>WHY THE DELIVERY MUST BE IDEMPOTENT BY EVENT ID, NOT BY ATTEMPT.</strong> The
  * outbox publishes at-least-once (task 5.3): a publish can succeed and the process can die
@@ -59,12 +62,12 @@ import org.testcontainers.utility.MountableFile;
  * convention, because the body is the bank's to parse and the header is the platform's to
  * promise.
  *
- * <p><strong>WHY THIS TEST COMPILES AND FAILS AT RUNTIME, RATHER THAN FAILING TO COMPILE.</strong>
+ * <p><strong>WHY THIS TEST ASSERTS THE CONTRACT, NOT THE CLASSES.</strong>
  * A test written against {@code new WebhookDispatcher(...)} would not compile, and a compile
- * error fails the whole {@code test-compile} phase — reporting all 328 green unit tests as
- * failing and saying nothing about the webhook at all. **A broken build is not a demonstration
- * of a missing feature.** These tests assert the database contract and the wire contract, and
- * they fail on the missing relation, with a message that names exactly what 9.7 has to build.
+ * error fails the whole {@code test-compile} phase — reporting every green test as failing and
+ * saying nothing about the webhook at all. **A broken build is not a demonstration of a missing
+ * feature.** These tests assert the database contract and the wire contract, so a failure names
+ * exactly what is missing rather than drowning the suite in one build error.
  *
  * <p><strong>THE DEDUPLICATION MUST BE INSIDE THE DELIVERY, NOT AROUND IT.</strong> The
  * platform must not send the same verdict twice even if the outbox redelivers it. So the
@@ -100,7 +103,7 @@ class WebhookDeliveryIdempotencyIT {
 
     @BeforeAll
     static void applyMigrations() {
-        // The webhook schema's migrations DO NOT EXIST YET. Task 9.7 must create
+        // The webhook schema's migrations come from task 9.7 —
         // src/main/resources/db/migration/webhook/V1__create_webhook_deliveries.sql.
         Flyway.configure()
                 .dataSource(ownerDataSource())
