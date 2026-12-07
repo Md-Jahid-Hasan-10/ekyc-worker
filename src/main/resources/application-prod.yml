@@ -107,6 +107,21 @@ ekyc:
     provider-email: ${EKYC_EMAIL_PROVIDER}
     provider-sms: ${EKYC_SMS_PROVIDER}
 
+  # ---------------------------------------------------------------------------
+  # The webhook module's signing secret (task 9.7).
+  #
+  # There is NO default: if the variable is missing the worker fails to start,
+  # which is the correct outcome. It must not fall back to the development
+  # secret — a bank whose webhook signature can be forged with a secret that is
+  # published in the source repository has no webhook at all, and it has the
+  # bank's CONFIDENCE that it has one, which is worse.
+  #
+  # The guard reads the CONFIGURED SECRET and refuses the prod profile when it
+  # is still the development default.
+  # ---------------------------------------------------------------------------
+  webhook:
+    secret: ${EKYC_WEBHOOK_SECRET}
+
   # Restrictive CORS. The worker serves no HTTP, so this is declarative only —
   # but it is here so that the prod profile can never inherit the sandbox's
   # permissive '*' by omission.

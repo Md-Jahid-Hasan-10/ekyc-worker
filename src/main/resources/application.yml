@@ -283,6 +283,25 @@ ekyc:
     notification-service-username: ${EKYC_DB_USER_NOTIFICATION_SERVICE:ekyc_notification_service}
     notification-service-password: ${EKYC_DB_PASSWORD_NOTIFICATION_SERVICE:ekyc_local_dev}
 
+    # The WEBHOOK SERVICE's role (worker task 9.7).
+    #
+    # A separate role from the `webhook:` entry above, for the same reason the document,
+    # OCR, risk, screening and notification services have their own: ADMINISTERING A TABLE
+    # AND DELIVERING A BANK'S VERDICT ARE DIFFERENT POWERS. A role that could do both on its
+    # own initiative could deliver a verdict AND rewrite the record that it was delivered —
+    # and a delivery log that can be quietly altered is not evidence that the bank was told.
+    #
+    # IT MAY UPDATE, WHICH NO OTHER SERVICE ROLE MAY. The retry schedule needs it: a
+    # delivery's attempt count and next attempt time change as the delivery progresses, and
+    # there is no way to run a schedule that only ever appends. A delivery that could never
+    # be marked DELIVERED would retry five times at a bank that had already accepted the
+    # first — and a bank that receives the same verdict five times acts on it five times.
+    #
+    # NO DELETE. The bank's evidence of what the platform told it must not be erasable by the
+    # platform.
+    webhook-service-username: ${EKYC_DB_USER_WEBHOOK_SERVICE:ekyc_webhook_service}
+    webhook-service-password: ${EKYC_DB_PASSWORD_WEBHOOK_SERVICE:ekyc_local_dev}
+
   # ---------------------------------------------------------------------------
   # The audit retention job's schedule.
   #
@@ -449,6 +468,28 @@ ekyc:
     # The classpath resource holding the template set. Only used when the templates
     # are loaded from a resource rather than from the compiled-in built-in set.
     templates-resource: ${EKYC_NOTIFICATION_TEMPLATES_RESOURCE:notification/templates.yml}
+
+  # ---------------------------------------------------------------------------
+  # The webhook module (worker task 9.7).
+  #
+  # THE SIGNING SECRET IS A PROPERTY, NOT A CONSTANT. Every other swappable
+  # capability in the platform is a configuration change rather than a code change,
+  # and the signing secret is the one that must be — a secret that lives in the code
+  # is a secret that ends up in the repository and in every build artefact.
+  #
+  # THE DEFAULT IS A DEVELOPMENT SECRET AND IT IS REFUSED BY THE `prod` PROFILE.
+  # A bank whose webhook signature can be forged with a secret that is published in
+  # the source repository has no webhook at all — and it has the bank's CONFIDENCE
+  # that it has one, which is worse.
+  #
+  # THE TOLERANCE IS THE REPLAY WINDOW. Five minutes: long enough that a real
+  # delivery is never rejected for being slow, short enough that a captured
+  # delivery cannot be replayed for hours.
+  # ---------------------------------------------------------------------------
+  webhook:
+    secret: ${EKYC_WEBHOOK_SECRET:ekyc-local-development-webhook-secret}
+    tolerance-millis: ${EKYC_WEBHOOK_TOLERANCE_MS:300000}
+    timeout-millis: ${EKYC_WEBHOOK_TIMEOUT_MS:10000}
 
   # ---------------------------------------------------------------------------
   # The outbox publisher's poll interval.

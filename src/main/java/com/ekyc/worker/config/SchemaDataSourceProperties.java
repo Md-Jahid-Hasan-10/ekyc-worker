@@ -352,6 +352,38 @@ public class SchemaDataSourceProperties {
      */
     private String notificationServicePassword = "ekyc_local_dev";
 
+    /**
+     * The username of the WEBHOOK SERVICE's role.
+     *
+     * <p><strong>WHY IT IS A SEPARATE ROLE FROM {@code ekyc_webhook_app}.</strong> Administering
+     * a table and delivering a bank's verdict are different powers. A role that could both on
+     * its own initiative could deliver a verdict AND rewrite the record that it was
+     * delivered — and a delivery log that can be quietly altered is not evidence that the
+     * bank was told.
+     *
+     * <p><strong>AND WHY IT MAY UPDATE, WHEN NO OTHER SERVICE ROLE MAY.</strong> The retry
+     * schedule needs it: a delivery's attempt count and next attempt time change as the
+     * delivery progresses, and there is no way to run a schedule that only ever appends. A
+     * delivery that could never be marked DELIVERED would retry five times at a bank that had
+     * already accepted the first — and a bank that receives the same verdict five times acts
+     * on it five times.
+     *
+     * <p>It gets NO DELETE. The bank's evidence of what the platform told it must not be
+     * erasable by the platform.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql}; its
+     * table-level grants are in the worker's
+     * {@code webhook/V1__create_webhook_deliveries.sql}.
+     */
+    private String webhookServiceUsername = "ekyc_webhook_service";
+
+    /**
+     * The password of the webhook service role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String webhookServicePassword = "ekyc_local_dev";
+
     public String getUrl() {
         return url;
     }
@@ -625,6 +657,42 @@ public class SchemaDataSourceProperties {
      */
     public void setNotificationServicePassword(String notificationServicePassword) {
         this.notificationServicePassword = notificationServicePassword;
+    }
+
+    /**
+     * Returns the WEBHOOK SERVICE role's username.
+     *
+     * @return the username
+     */
+    public String getWebhookServiceUsername() {
+        return webhookServiceUsername;
+    }
+
+    /**
+     * Sets the WEBHOOK SERVICE role's username.
+     *
+     * @param webhookServiceUsername the username
+     */
+    public void setWebhookServiceUsername(String webhookServiceUsername) {
+        this.webhookServiceUsername = webhookServiceUsername;
+    }
+
+    /**
+     * Returns the WEBHOOK SERVICE role's password.
+     *
+     * @return the password
+     */
+    public String getWebhookServicePassword() {
+        return webhookServicePassword;
+    }
+
+    /**
+     * Sets the WEBHOOK SERVICE role's password.
+     *
+     * @param webhookServicePassword the password
+     */
+    public void setWebhookServicePassword(String webhookServicePassword) {
+        this.webhookServicePassword = webhookServicePassword;
     }
 
     /**
