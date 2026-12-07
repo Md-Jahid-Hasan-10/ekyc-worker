@@ -189,6 +189,21 @@ beans assemble and the provider is selected:
   yet. The recommendation is recorded on the screening request for whoever owns the
   workflow to act on.
 
+## The infra half
+
+The role itself lives in the other repo: `ekyc-platform-infra` `6e9151d`, branch
+`feat/9.5-screening-service-grant`. It adds `ekyc_screening_service` to
+`init/02-worker-roles.sql` — USAGE on two schemas and nothing else, with the
+table-level grants in the migrations that own the tables.
+
+**That database was built and checked end-to-end**, not just written: the real
+`init/01-schemas.sql` and `init/02-worker-roles.sql` were run as Postgres init
+scripts, the worker's Flyway migrations were applied on top, and the real
+`ScreeningService` was then run against it as the real `ekyc_screening_service`
+role. The results are in the task breakdown's verification block. The worker's own
+integration tests use the worker's TEST FIXTURE instead, so this path had never been
+exercised before — and it is the path production takes.
+
 ## The one thing a reviewer should be careful about
 
 `ScreeningService.screen(...)` returns `ScreeningOutcome.CLEAR` for a **skip**. That is
@@ -199,3 +214,9 @@ the authoritative answer, and `SKIPPED` there means the provider was never calle
 
 This is called out in the code and it is the thing most likely to surprise the next
 caller.
+
+There is a second sharp edge, this one in the database rather than the API: **reading
+the screening rows back outside a transaction, with no tenant context set, returns zero
+rows rather than an error.** That is the RLS policy working exactly as designed — the
+`NULLIF` comparison denies every row — and it is why the first attempt at reading the
+rows back looked like data loss.
