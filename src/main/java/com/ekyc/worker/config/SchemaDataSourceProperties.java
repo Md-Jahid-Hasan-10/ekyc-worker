@@ -318,6 +318,42 @@ public class SchemaDataSourceProperties {
     private String screeningServicePassword = "ekyc_local_dev";
 
     /**
+     * The username of the FACE SERVICE role — the one that may assess liveness, compare
+     * faces and record the results.
+     *
+     * <p><strong>WHY THIS ROLE EXISTS SEPARATELY FROM {@code ekyc_face_app}.</strong>
+     * The same reason it exists separately in the risk and screening modules:
+     * ADMINISTERING A TABLE AND WRITING A RECORD INTO IT ARE DIFFERENT POWERS. A role
+     * that could do both on its own initiative could record a liveness verdict AND
+     * rewrite the record of it.
+     *
+     * <p><strong>AND HERE IT IS SHARPER THAN THE OTHER MODULES.</strong> A screening
+     * result is a regulatory statement about a named person's NAME. A liveness or
+     * face-match result is a regulatory statement about a named person's FACE. So
+     * {@code ekyc_face_service} may INSERT liveness and face-match results and READ
+     * them, and it may not UPDATE or DELETE either — a biometric result that can be
+     * quietly altered is not a result.
+     *
+     * <p><strong>WHY IT NEEDS RIGHTS ON TWO SCHEMAS.</strong> The face result and its
+     * audit event must commit TOGETHER — two DataSources would mean two connections and
+     * two commits, because Spring binds a transaction's connection by DataSource
+     * INSTANCE. The same constraint the risk and screening paths already live with.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql};
+     * its table-level grants are in the worker's
+     * {@code face/V1__create_face_tables.sql} and
+     * {@code audit/V9__grant_face_service_audit.sql}.
+     */
+    private String faceServiceUsername = "ekyc_face_service";
+
+    /**
+     * The password of the face service role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String faceServicePassword = "ekyc_local_dev";
+
+    /**
      * The username of the NOTIFICATION SERVICE role — the one that may send a customer's
      * message and record that it did.
      *
@@ -657,6 +693,43 @@ public class SchemaDataSourceProperties {
      */
     public void setScreeningServicePassword(String screeningServicePassword) {
         this.screeningServicePassword = screeningServicePassword;
+    }
+
+    /**
+     * Returns the FACE SERVICE role's username — the one that may assess liveness,
+     * compare faces and record the results.
+     *
+     * @return the username
+     */
+    public String getFaceServiceUsername() {
+        return faceServiceUsername;
+    }
+
+    /**
+     * Sets the FACE SERVICE role's username.
+     *
+     * @param faceServiceUsername the username
+     */
+    public void setFaceServiceUsername(String faceServiceUsername) {
+        this.faceServiceUsername = faceServiceUsername;
+    }
+
+    /**
+     * Returns the FACE SERVICE role's password.
+     *
+     * @return the password
+     */
+    public String getFaceServicePassword() {
+        return faceServicePassword;
+    }
+
+    /**
+     * Sets the FACE SERVICE role's password.
+     *
+     * @param faceServicePassword the password
+     */
+    public void setFaceServicePassword(String faceServicePassword) {
+        this.faceServicePassword = faceServicePassword;
     }
 
     /**

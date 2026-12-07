@@ -64,6 +64,38 @@ ekyc:
   jwt:
     secret: ${EKYC_JWT_SECRET}
 
+  # ---------------------------------------------------------------------------
+  # The face module's providers (task 10.3).
+  #
+  # THE MOCKS, because a sandbox has no AWS account and no customer whose
+  # biometrics may be sent to one. Both mocks report `productionReady() == false`,
+  # and their names say what they are, so every stored row in a sandbox is
+  # visibly not a production result.
+  #
+  # The sandbox is NOT the prod profile, so the prod guard does not fire here —
+  # which is the point of a sandbox. What the guard prevents is the sandbox
+  # configuration reaching a PRODUCTION deployment, and it does that by reading
+  # the provider OBJECT rather than the name.
+  # ---------------------------------------------------------------------------
+  face:
+    liveness-provider: ${EKYC_LIVENESS_PROVIDER:mock-liveness}
+    face-match-provider: ${EKYC_FACE_PROVIDER:mock-face-match}
+
+    # Singapore — the closest AWS region to Bangladesh. It is the same default the
+    # prod profile uses, so the two cannot drift apart on the region.
+    region: ${EKYC_AWS_REGION:ap-southeast-1}
+
+    # The LIVENESS region — the same default the prod profile uses, so the two
+    # cannot drift apart on it. It is NOT the same region as the face-match one,
+    # because AWS does not offer Rekognition Face Liveness in Singapore. See the
+    # comment in application.yml.
+    liveness-region: ${EKYC_AWS_LIVENESS_REGION:ap-south-1}
+
+    # The sandbox never reaches AWS, so the liveness output bucket is empty here.
+    # It is still declared so the two profiles have the same shape and the
+    # difference is visible.
+    liveness-output-bucket: ${EKYC_AWS_LIVENESS_BUCKET:}
+
   # Permissive CORS for local dev. The worker serves no HTTP, so CORS is
   # irrelevant here — it is declared only so the two profiles have the same
   # shape and the difference is visible.

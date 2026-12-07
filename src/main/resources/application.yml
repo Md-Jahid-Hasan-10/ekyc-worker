@@ -283,6 +283,31 @@ ekyc:
     screening-service-username: ${EKYC_DB_USER_SCREENING_SERVICE:ekyc_screening_service}
     screening-service-password: ${EKYC_DB_PASSWORD_SCREENING_SERVICE:ekyc_local_dev}
 
+    # The FACE SERVICE's role (worker task 10.3).
+    #
+    # A separate role from the `face:` entry above, for the same reason the document,
+    # OCR, risk and screening services have their own: ADMINISTERING A TABLE AND
+    # ASSESSING A CUSTOMER'S BIOMETRICS ARE DIFFERENT POWERS. The `face:` role owns the
+    # schema; the service role runs the assessment and records the result.
+    #
+    # AND HERE IT IS SHARPER THAN THE OTHER MODULES. A screening result is a regulatory
+    # statement about a named person's NAME. A liveness or face-match result is a
+    # regulatory statement about a named person's FACE. A role that could both record a
+    # biometric verdict AND rewrite the record of it could make the bank's evidence of
+    # its own identity verification say something else.
+    #
+    # The face path writes to TWO schemas — `face` (the liveness and face-match results)
+    # and `audit` (the audit event) — and those writes must commit TOGETHER. A stored
+    # liveness verdict with no audit event is a verdict nobody can show was made. One
+    # Postgres connection CAN span both schemas, but one Spring transaction cannot span
+    # two DataSources. So there is one pool and one role, holding rights on both schemas.
+    #
+    # The role is narrow: USAGE on both schemas; SELECT and INSERT on the face tables
+    # and on audit.audit_events; and NOTHING else — no UPDATE, no DELETE, no DDL. A
+    # biometric result stays append-only, and so does the audit trail.
+    face-service-username: ${EKYC_DB_USER_FACE_SERVICE:ekyc_face_service}
+    face-service-password: ${EKYC_DB_PASSWORD_FACE_SERVICE:ekyc_local_dev}
+
     # The NOTIFICATION SERVICE's role (worker task 9.6).
     #
     # A separate role from the `notification:` entry above, for the same reason the
@@ -462,6 +487,90 @@ ekyc:
     # The classpath resource holding the mock provider's test map. Only used by the
     # mock provider.
     mock-resource: ${EKYC_SCREENING_MOCK_RESOURCE:screening/mock-screening.yml}
+
+  # ---------------------------------------------------------------------------
+  # The face module (worker task 10.3).
+  #
+  # TWO CAPABILITIES, ONE SDK. Liveness and face match share the AWS Rekognition
+  # client and the credentials — MASTER.md's "One SDK, two capabilities". One client
+  # means one credential chain, one connection pool, and one place to change a region
+  # or a timeout.
+  #
+  # WHICH PROVIDER EACH CAPABILITY USES. The only values today are `mock-liveness`
+  # and `mock-face-match` — and NEITHER MOCK IS PRODUCTION-READY.
+  #
+  # And the `prod` profile REFUSES TO START with them, because a liveness verdict the
+  # mock produced is a fraud control that did not run, reported as a fraud control that
+  # passed. There is no symptom to detect it by: every check passes, every audit row
+  # is written, the session completes and looks completely healthy. The fiction is
+  # discovered by the bank, on a real customer, in production. The guard reads the
+  # provider OBJECT — the engine that will actually run — rather than the configured
+  # NAME, because the gap between those two is exactly where R15 lives.
+  #
+  # An UNRECOGNISED value is a startup failure, not a silent fallback: a misspelled
+  # property that quietly fell back to the mock would put liveness results in front of
+  # a bank that no liveness provider produced.
+  #
+  # THE TWO PROVIDER PROPERTIES ARE SEPARATE because the real face-match provider and
+  # the real liveness provider are separate decisions, and "half migrated" is a state
+  # a migration genuinely passes through.
+  # ---------------------------------------------------------------------------
+  face:
+    liveness-provider: ${EKYC_LIVENESS_PROVIDER:mock-liveness}
+    face-match-provider: ${EKYC_FACE_PROVIDER:mock-face-match}
+
+    # The AWS region the Rekognition client talks to for FACE MATCH.
+    #
+    # `ap-southeast-1` is Singapore — the closest AWS region to Bangladesh. It is a
+    # property because a deployment may need to move, and because the latency figure
+    # in the cost document is measured against THIS value.
+    region: ${EKYC_AWS_REGION:ap-southeast-1}
+
+    # The AWS region the LIVENESS calls go to — A SEPARATE REGION, and it has to be.
+    #
+    # AWS does not offer Amazon Rekognition Face Liveness in `ap-southeast-1`. The
+    # service is offered in exactly eight regions:
+    #
+    #   us-east-1, us-west-2, eu-west-1, ap-south-1,
+    #   ap-northeast-1, ap-southeast-5, ap-southeast-7, sa-east-1
+    #
+    # `ap-south-1` (Mumbai) is the default because it is the closest of the eight to
+    # Bangladesh. The liveness output bucket below must be in THIS region, not in the
+    # face-match region.
+    #
+    # THE DATA-RESIDENCY CONSEQUENCE: a selfie is uploaded to Mumbai, not to
+    # Singapore. The bank's data-residency position is about India, not Singapore, and
+    # the answer is different. This is recorded in the cost-and-latency document.
+    liveness-region: ${EKYC_AWS_LIVENESS_REGION:ap-south-1}
+
+    # The maximum number of faces Rekognition will look for per request. A COST
+    # CONTROL: the bound is sent to AWS on every request, so the ceiling is enforced
+    # by the service rather than by our hopes. One face is what a selfie has.
+    max-faces: ${EKYC_AWS_MAX_FACES:1}
+
+    # The request timeout for the Rekognition calls. The liveness API takes 1.5-3.5
+    # seconds with the upload included, so the default is above that and below the
+    # point where a customer watching a progress spinner gives up.
+    request-timeout: ${EKYC_AWS_REQUEST_TIMEOUT:30s}
+
+    # The face-match similarity threshold. AWS recommends 0.85; below it false accepts
+    # rise, above it genuine customers are rejected. It is recorded with every
+    # result, so the threshold that actually applied can be read back later.
+    match-threshold: ${EKYC_FACE_MATCH_THRESHOLD:0.85}
+
+    # The S3 bucket the AWS liveness service writes its audit images into. The AWS
+    # liveness API REQUIRES an output bucket — it has nowhere to put the reference
+    # image otherwise — and the bucket must be in the LIVENESS region (the one above),
+    # not the face-match region.
+    #
+    # NOTE: AWS Face Liveness is a generally-available service, BUT it is offered in
+    # only EIGHT regions, and `ap-southeast-1` is not one of them — which is why the
+    # liveness region is a separate property above. If the region is wrong, the worker
+    # fails at startup rather than at the first verification, and it NEVER falls back to
+    # the mock, because a mock liveness result reported to a bank as real is the R15
+    # failure the whole guard architecture exists to prevent.
+    liveness-output-bucket: ${EKYC_AWS_LIVENESS_BUCKET:}
+    liveness-output-key-prefix: ${EKYC_AWS_LIVENESS_BUCKET_PREFIX:face-liveness/}
 
   # ---------------------------------------------------------------------------
   # The notification module (worker task 9.6).
