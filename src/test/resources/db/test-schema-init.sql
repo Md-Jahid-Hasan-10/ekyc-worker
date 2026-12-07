@@ -274,6 +274,69 @@ CREATE ROLE ekyc_webhook_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREAT
 CREATE SCHEMA webhook AUTHORIZATION ekyc_webhook_app;
 GRANT USAGE ON SCHEMA webhook TO ekyc_webhook_app;
 
+-- The WEBHOOK SERVICE role (worker task 9.7). It delivers a verdict to the bank
+-- and records what happened.
+--
+-- WHY A SEPARATE ROLE FROM ekyc_webhook_app. Administering a table and delivering
+-- a bank's verdict are different powers. A role that could both on its own
+-- initiative could deliver a verdict AND rewrite the record that it was
+-- delivered — and a delivery log that can be quietly altered is not evidence
+-- that the bank was told.
+--
+-- AND IT MAY UPDATE, WHICH NO OTHER SERVICE ROLE IN THE WORKER MAY. The retry
+-- schedule needs it: a delivery's attempt count and next attempt time change as
+-- the delivery progresses, and there is no way to run a schedule that only ever
+-- appends. A delivery that could never be marked DELIVERED would retry five
+-- times at a bank that had already accepted the first.
+--
+-- NO DELETE, ON EITHER TABLE. The bank's evidence of what it was told must not
+-- be erasable by the platform.
+--
+-- The table-level grants are in the worker's
+-- webhook/V1__create_webhook_deliveries.sql, because a GRANT on a table that
+-- does not exist yet fails and this script runs BEFORE Flyway creates it.
+CREATE ROLE ekyc_webhook_service LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA webhook TO ekyc_webhook_service;
+
+-- AND ON `shared` — FOR THE DEAD LETTER (worker task 9.7).
+--
+-- MASTER.md task 9.7: "five attempts, then the delivery is marked FAILED and the payload
+-- goes to the DLT". The payload must survive the failure, and it must survive it TOGETHER
+-- with the FAILED mark — a delivery marked FAILED whose payload was never parked is a
+-- payload that is gone.
+--
+-- So the dead letter is written to shared.outbox in the SAME TRANSACTION as the FAILED
+-- update. A transaction's connection is bound by DataSource INSTANCE, so the webhook
+-- service's pool spans BOTH `webhook` and `shared`, and the role holds rights on both.
+--
+-- The table-level grant on shared.outbox is the API's (`shared`'s DDL is the API's,
+-- decision D8) and lands in the API's shared/V1__create_outbox.sql.
+--
+-- The SCHEMA-level grant itself is DOWN BELOW, next to `CREATE SCHEMA shared` — a GRANT
+-- ON SCHEMA fails when the schema does not exist yet, and `shared` is created after
+-- `webhook` in this script.
+
+-- ---------------------------------------------------------------------------
+-- The webhook RETRY JOB's tenant discovery (worker task 9.7).
+--
+-- The same pattern as ekyc_audit_discovery, and for the same reason. The retry job
+-- asks "which deliveries are due?" with no tenant context set, and under default-deny
+-- RLS with FORCE that returns ZERO ROWS — not an error, zero rows. The job would
+-- report "nothing is due", every time, forever.
+--
+-- NOLOGIN is the load-bearing part: the role cannot be connected to, so its BYPASSRLS
+-- is usable only through the SECURITY DEFINER function it owns. The job's own role
+-- still cannot read a single row; the function gives it a tenant LIST, and the job
+-- then reads each tenant's due deliveries under that tenant's own context.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_webhook_discovery NOLOGIN NOSUPERUSER NOCREATEDB
+  NOCREATEROLE BYPASSRLS;
+-- USAGE is REQUIRED: the function's body executes with its OWNER's privileges, and
+-- the body's `webhook.webhook_deliveries` reference must resolve against the `webhook`
+-- schema by that owner. Without it the function fails at runtime for every caller.
+GRANT USAGE ON SCHEMA webhook TO ekyc_webhook_discovery;
+
 CREATE ROLE ekyc_audit_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA audit AUTHORIZATION ekyc_audit_app;
@@ -361,6 +424,18 @@ CREATE ROLE ekyc_shared_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATE
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA shared AUTHORIZATION ekyc_shared_app;
 GRANT USAGE ON SCHEMA shared TO ekyc_shared_app;
+
+-- AND the WEBHOOK SERVICE, for the dead letter (worker task 9.7).
+--
+-- The webhook service's pool spans BOTH `webhook` and `shared`, because the dead letter
+-- and the delivery's FAILED mark must commit TOGETHER — and a transaction's connection is
+-- bound by DataSource INSTANCE, so one role spanning both schemas is what makes the two
+-- writes atomic. The grant is HERE, next to the schema's creation, because a GRANT ON
+-- SCHEMA fails when the schema does not exist yet.
+--
+-- The table-level grant on shared.outbox is the API's (`shared`'s DDL is the API's,
+-- decision D8) and lands in the API's shared/V1__create_outbox.sql.
+GRANT USAGE ON SCHEMA shared TO ekyc_webhook_service;
 
 -- ---------------------------------------------------------------------------
 -- The outbox PUBLISHER's role.
