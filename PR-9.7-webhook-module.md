@@ -6,6 +6,15 @@ bank configured, and dead-lettered when the bank will not answer.**
 > "a bad signature is rejected and the retry schedule is exact" — MASTER.md task 9.7
 > "a receiver that verifies the signature rejects a tampered body; the retry schedule fires at the right intervals; after five failures the delivery is FAILED and lands in the DLT."
 
+**This PR is one of three.** The other two are the roles this module connects as, and the
+`shared.outbox` grant the dead letter needs:
+
+| | |
+|---|---|
+| the worker (this PR) | [`feat/9.7-webhook-module`](https://github.com/Md-Jahid-Hasan-10/ekyc-worker/pull/new/feat/9.7-webhook-module) |
+| the infra roles | [`feat/9.7-webhook-service-grant`](https://github.com/Md-Jahid-Hasan-10/ekyc-platform-infra/pull/new/feat/9.7-webhook-service-grant) |
+| the API's `shared.outbox` grant | [`feat/9.7-webhook-dead-letter-grant`](https://github.com/Md-Jahid-Hasan-10/ekyc-api/pull/new/feat/9.7-webhook-dead-letter-grant) |
+
 ---
 
 ## What lands
@@ -370,6 +379,12 @@ confidently wrong.
 - **The dead letter's Kafka topic's consumer.** The platform's `webhook.delivery_failed`
   topic is created by the infra repo's topic script, and the platform's own DLT
   (`.dlt`) catches anything the platform cannot process.
+
+**AND THE THREE PARTS THAT ARE *NOT* IN THIS REPO.** The `ekyc_webhook_service` role and
+the `ekyc_webhook_discovery` role live in the infra repo's `init/02-worker-roles.sql`, and
+the `shared.outbox` grant lives in the API's `shared/V1__create_outbox.sql` — because a
+grant on a table lives in the migration of the schema that **OWNS** the table (decision
+D8), and `shared`'s DDL is the API's. All three are in the two companion PRs above.
 
 ---
 
