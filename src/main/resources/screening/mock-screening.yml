@@ -1,0 +1,53 @@
+# ---------------------------------------------------------------------------
+# The mock screening provider's test map.
+#
+# THIS IS NOT A SCREENING LIST. It is a lookup table that lets a test say
+# "this customer is a PEP" without a network call, and "this customer is
+# nobody special" without one either.
+#
+# The provider that reads it is NOT production-ready, and the prod profile
+# refuses to start with it (see ScreeningConfig). Its name — "mock-screening"
+# — is recorded on every screening result it produces, so a stored screening
+# always says which engine produced it. That is MASTER.md's R15: an OSS or
+# mock result must never be mistaken for a real one.
+#
+# A name that is NOT in this map is CLEAR. The map IS the list.
+#
+# The format:
+#
+#   entries:
+#     - name:        the name to match, case-insensitively
+#       outcome:    CLEAR | HIT | POTENTIAL_MATCH
+#       category:   PEP | SANCTIONS | ADVERSE_MEDIA
+#       details:    free text — the provider's own detail about the match
+#       strength:   0.0 to 1.0 — the provider's confidence in the match
+# ---------------------------------------------------------------------------
+entries:
+  # A PEP match — the example MASTER.md task 9.5 names.
+  - name: "Hasina Akter"
+    outcome: HIT
+    category: PEP
+    details: "Matches a listed politically exposed person on name and date of birth."
+    strength: 0.97
+
+  # A sanctions match, at a lower strength — a weaker lead, still a lead.
+  - name: "Karim Uddin"
+    outcome: HIT
+    category: SANCTIONS
+    details: "Name matches a sanctions list entry; nationality differs."
+    strength: 0.82
+
+  # A potential match — similar to a list entry, but not an exact match.
+  - name: "Rahim Chowdhury"
+    outcome: POTENTIAL_MATCH
+    category: ADVERSE_MEDIA
+    details: "Similar to a listed adverse-media entry; the date of birth differs."
+    strength: 0.61
+
+  # An entry whose outcome is CLEAR — the map can say "screened, nothing
+  # found", which is a different record from "not in the map at all".
+  - name: "Sultana Begum"
+    outcome: CLEAR
+    category: PEP
+    details: "Checked against the PEP list and found not to match."
+    strength: 0.0

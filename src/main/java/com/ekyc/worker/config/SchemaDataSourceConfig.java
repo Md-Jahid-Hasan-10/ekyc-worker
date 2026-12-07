@@ -634,4 +634,112 @@ public class SchemaDataSourceConfig {
     public RiskFactorAssembler riskFactorAssembler(OcrRiskFlagSource ocrRiskFlagSource) {
         return new RiskFactorAssembler(ocrRiskFlagSource);
     }
+
+    // ---------------------------------------------------------------------------
+    // THE SCREENING MODULE (task 9.5).
+    //
+    // The same shape as the risk module's wiring: ONE pool for the service role,
+    // holding rights on the screening schema AND the audit schema, so that a
+    // screening request and its audit event commit together.
+    //
+    // The screening schema is owned by `ekyc_screening_app`, and the service role
+    // `ekyc_screening_service` may INSERT and SELECT and nothing else — no UPDATE,
+    // no DELETE — so a screening record about a named person cannot be altered or
+    // removed.
+    // ---------------------------------------------------------------------------
+
+    /**
+     * The SCREENING SERVICE's DataSource.
+     *
+     * <p><strong>WHY IT IS A SEPARATE POOL FROM THE PER-SCHEMA ONE.</strong> The
+     * per-schema {@code screeningJdbcTemplate} runs as {@code ekyc_screening_app},
+     * which OWNS the screening schema and administers its tables. The service role
+     * is the narrower one: it may write a screening and read it back, and it may
+     * not administer anything. A component that wants to WRITE a screening asks for
+     * {@code screeningServiceJdbcTemplate}; one that wants to read the catalogue
+     * asks for the per-schema template.
+     *
+     * <p><strong>AND WHY IT NEEDS THE AUDIT SCHEMA TOO.</strong> The screening request
+     * and its audit event must commit together, and Spring binds a transaction's
+     * connection by DataSource INSTANCE — so two pools would mean two connections
+     * and two commits. The role holds USAGE on both schemas.
+     *
+     * <p>The role is created in {@code ekyc-platform-infra/init/02-worker-roles.sql},
+     * and its table-level grants are in the worker's
+     * {@code screening/V1__create_screening_tables.sql} and
+     * {@code audit/V6__grant_screening_service_audit.sql}.
+     */
+    @Bean
+    public DataSource screeningServiceDataSource(SchemaDataSourceProperties properties) {
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setPoolName("ekyc-worker-screening-service-pool");
+        dataSource.setJdbcUrl(properties.getUrl());
+        dataSource.setUsername(properties.getScreeningServiceUsername());
+        dataSource.setPassword(properties.getScreeningServicePassword());
+        dataSource.setMaximumPoolSize(properties.getMaximumPoolSize());
+        dataSource.setMinimumIdle(properties.getMinimumIdle());
+        dataSource.setConnectionTimeout(properties.getConnectionTimeoutMs());
+        dataSource.setSchema("screening");
+        return dataSource;
+    }
+
+    /**
+     * The transaction manager over the SCREENING SERVICE's DataSource.
+     *
+     * <p>Built over the SAME DataSource instance the templates use — Spring keys the
+     * thread-bound connection by DataSource instance, so a transaction manager over a
+     * different instance would put the screening request and its audit event on two
+     * separate connections.
+     */
+    @Bean
+    public PlatformTransactionManager screeningServiceTransactionManager(
+            @Qualifier("screeningServiceDataSource") DataSource screeningServiceDataSource) {
+        return new DataSourceTransactionManager(screeningServiceDataSource);
+    }
+
+    /**
+     * The SCREENING SERVICE's {@link JdbcTemplate}, over the service's DataSource.
+     */
+    @Bean
+    public JdbcTemplate screeningServiceJdbcTemplate(
+            @Qualifier("screeningServiceDataSource") DataSource screeningServiceDataSource) {
+        return new JdbcTemplate(screeningServiceDataSource);
+    }
+
+    /**
+     * The transaction template the screening service runs its screenings in.
+     */
+    @Bean
+    public TransactionTemplate screeningServiceTransactionTemplate(
+            @Qualifier("screeningServiceTransactionManager")
+                    PlatformTransactionManager screeningServiceTransactionManager) {
+        return new TransactionTemplate(screeningServiceTransactionManager);
+    }
+
+    /**
+     * The tenant-context helper the screening service uses.
+     *
+     * <p>Over the screening service's DataSource, so the {@code set_config} it runs
+     * lands on the transaction's own connection — the one the RLS policy governs.
+     */
+    @Bean
+    public TenantContext screeningServiceTenantContext(
+            @Qualifier("screeningServiceJdbcTemplate") JdbcTemplate jdbc) {
+        return new TenantContext(jdbc);
+    }
+
+    /**
+     * The SCREENING SERVICE's audit writer.
+     *
+     * <p>A SECOND instance of the same port, over the screening service's OWN pool.
+     * The audit consumer's writer is over a different pool, and using it here would
+     * put the screening request's audit event on a DIFFERENT CONNECTION from the
+     * request itself — with its own commit, and its own rollback.
+     */
+    @Bean
+    public AuditEventWriter screeningServiceAuditWriter(
+            @Qualifier("screeningServiceJdbcTemplate") JdbcTemplate jdbc,
+            AuditHashChain auditHashChain) {
+        return new AuditService(jdbc, auditHashChain);
+    }
 }

@@ -237,6 +237,29 @@ ekyc:
     risk-service-username: ${EKYC_DB_USER_RISK_SERVICE:ekyc_risk_service}
     risk-service-password: ${EKYC_DB_PASSWORD_RISK_SERVICE:ekyc_local_dev}
 
+    # The SCREENING SERVICE's role (worker task 9.5).
+    #
+    # A separate role from the `screening:` entry above, for the same reason the
+    # document, OCR and risk services have their own: ADMINISTERING A TABLE AND
+    # RUNNING A SCREENING ARE DIFFERENT POWERS. The `screening:` role owns the
+    # schema; the service role runs the screening and records the result.
+    #
+    # The screening path writes to TWO schemas — `screening` (the request and the
+    # matches) and `audit` (the audit event) — and those writes must commit
+    # TOGETHER. A stored screening with no audit event is a decision nobody can see
+    # was made; and for a SKIPPED screening — the row that records that a customer's
+    # name was never sent to a screening provider — an un-audited skip is a skip
+    # nobody can demonstrate happened. One Postgres connection CAN span both
+    # schemas, but one Spring transaction cannot span two DataSources. So there is
+    # one pool and one role, holding rights on both schemas.
+    #
+    # The role is narrow: USAGE on both schemas; SELECT and INSERT on the screening
+    # tables and on audit.audit_events; and NOTHING else — no UPDATE, no DELETE, no
+    # DDL. A screening result is a record of what a provider found about a NAMED
+    # person, and a record that can be quietly altered or removed is not a record.
+    screening-service-username: ${EKYC_DB_USER_SCREENING_SERVICE:ekyc_screening_service}
+    screening-service-password: ${EKYC_DB_PASSWORD_SCREENING_SERVICE:ekyc_local_dev}
+
   # ---------------------------------------------------------------------------
   # The audit retention job's schedule.
   #
@@ -347,6 +370,33 @@ ekyc:
     # personal details are in Bangla, the document number and the MRZ are in Latin.
     # A Bengali-only model cannot read the Latin half.
     language: ${EKYC_OCR_LANGUAGE:ben+eng}
+
+  # ---------------------------------------------------------------------------
+  # The screening module (worker task 9.5).
+  #
+  # WHICH SCREENING ENGINE THIS DEPLOYMENT USES. The only value today is
+  # `mock-screening`, which is a YAML-driven test provider — a lookup table, not a
+  # screening list — and it is NOT production-ready.
+  #
+  # And the `prod` profile REFUSES TO START with it, because a screening result from
+  # a mock provider must never reach a production bank (R15: "the bank trusts a
+  # non-production result"). The guard reads the provider OBJECT — the engine that
+  # will actually run — rather than the configured NAME, because the gap between
+  # those two is exactly where R15 lives: the configuration could name a real
+  # provider while the worker is wired with the mock, and then a name-based guard
+  # passes while the bank receives mock screenings.
+  #
+  # An UNRECOGNISED value is a startup failure, not a silent fallback: a misspelled
+  # property that quietly fell back to the mock would put screening results in front
+  # of a bank that no screening provider produced.
+  # ---------------------------------------------------------------------------
+  screening:
+    # `mock-screening` today. A real provider arrives with the bank's vendor choice.
+    provider: ${EKYC_SCREENING_PROVIDER:mock-screening}
+
+    # The classpath resource holding the mock provider's test map. Only used by the
+    # mock provider.
+    mock-resource: ${EKYC_SCREENING_MOCK_RESOURCE:screening/mock-screening.yml}
 
   # ---------------------------------------------------------------------------
   # The outbox publisher's poll interval.
