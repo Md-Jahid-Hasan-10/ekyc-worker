@@ -237,6 +237,29 @@ ekyc:
     risk-service-username: ${EKYC_DB_USER_RISK_SERVICE:ekyc_risk_service}
     risk-service-password: ${EKYC_DB_PASSWORD_RISK_SERVICE:ekyc_local_dev}
 
+    # The RISK PROJECTION's role — the one that writes a computed risk grade onto
+    # the case (worker task 9.4's write-back; scenarios #8 and #15).
+    #
+    # A separate role from the `risk-service` entry above, and the separation is the
+    # point: the risk SERVICE role evaluates a case and stores the result, and it
+    # holds NO privilege on `workflow` at all. Widening it would give the module
+    # that COMPUTES a grade the ability to DECIDE what the case says about it.
+    #
+    # And the write it needs is NOT a table-level UPDATE. A whole-row UPDATE on
+    # `workflow.kyc_applications` would let the worker change `status`, and `status`
+    # is the workflow's authority. So this role holds a COLUMN-SCOPED UPDATE on
+    # exactly two columns — `risk_grade` and `risk_score` — and NOTHING ELSE on
+    # that table: no SELECT, no INSERT, no DELETE, no whole-row UPDATE.
+    #
+    # WHY IT NEEDS RIGHTS ON THREE SCHEMAS. The evaluation writes to
+    # `risk.risk_results`, to `audit.audit_events` and to
+    # `workflow.kyc_applications`, and those three writes must be ONE transaction —
+    # a case carrying a grade that no risk result supports is exactly the case a
+    # regulator looks at. Spring binds a transaction's connection by DataSource
+    # INSTANCE, so one role and one pool serve all three schemas.
+    risk-projection-username: ${EKYC_DB_USER_RISK_PROJECTION:ekyc_risk_projection}
+    risk-projection-password: ${EKYC_DB_PASSWORD_RISK_PROJECTION:ekyc_local_dev}
+
     # The SCREENING SERVICE's role (worker task 9.5).
     #
     # A separate role from the `screening:` entry above, for the same reason the

@@ -378,6 +378,43 @@ public class SchemaDataSourceProperties {
     private String webhookServiceUsername = "ekyc_webhook_service";
 
     /**
+     * The username of the RISK PROJECTION role — the one that writes a computed risk
+     * grade onto the case.
+     *
+     * <p><strong>WHY IT IS SEPARATE FROM {@link #riskServiceUsername}.</strong> The risk
+     * service's role evaluates a case and stores the result. It holds NO privilege on
+     * {@code workflow} at all, and it must not: widening it would give the module that
+     * COMPUTES a grade the ability to DECIDE what the case says about it. And the write it
+     * needs is not a table-level UPDATE — a whole-row UPDATE on
+     * {@code workflow.kyc_applications} would let the worker change {@code status}, and
+     * {@code status} is the workflow's authority. A worker that could move a case from
+     * {@code PENDING_MAKER} to {@code APPROVED} is not a worker writing a risk grade.
+     *
+     * <p>So the projection role holds a COLUMN-SCOPED UPDATE on exactly two columns —
+     * {@code risk_grade} and {@code risk_score} — and nothing else on the table.
+     *
+     * <p><strong>WHY IT NEEDS RIGHTS ON THREE SCHEMAS.</strong> The evaluation, its audit
+     * event and the case's grade must be ONE transaction, and Spring binds a transaction's
+     * connection by DataSource INSTANCE. So one role, one pool, three schemas.
+     *
+     * <p>The role is created by the API's {@code db/migration/roles} location — a role is a
+     * cluster-wide object, so it belongs to the roles location and not to any schema's
+     * series. Its {@code risk} rights are granted by the worker's
+     * {@code risk/V2__grant_risk_projection.sql}, its {@code audit} rights by
+     * {@code audit/V8__grant_risk_projection_audit.sql}, and its {@code workflow} rights by
+     * the API's {@code workflow/V12__grant_risk_projection.sql} — because that is the
+     * migration that owns the table.
+     */
+    private String riskProjectionUsername = "ekyc_risk_projection";
+
+    /**
+     * The password of the risk projection role.
+     *
+     * <p>Defaults to the shared worker password, like every other worker role.
+     */
+    private String riskProjectionPassword = "ekyc_local_dev";
+
+    /**
      * The password of the webhook service role.
      *
      * <p>Defaults to the shared worker password, like every other worker role.
@@ -667,7 +704,6 @@ public class SchemaDataSourceProperties {
     public String getWebhookServiceUsername() {
         return webhookServiceUsername;
     }
-
     /**
      * Sets the WEBHOOK SERVICE role's username.
      *
@@ -693,6 +729,43 @@ public class SchemaDataSourceProperties {
      */
     public void setWebhookServicePassword(String webhookServicePassword) {
         this.webhookServicePassword = webhookServicePassword;
+    }
+
+    /**
+     * Returns the RISK PROJECTION role's username — the one that writes a computed risk
+     * grade onto the case.
+     *
+     * @return the username
+     */
+    public String getRiskProjectionUsername() {
+        return riskProjectionUsername;
+    }
+
+    /**
+     * Sets the RISK PROJECTION role's username.
+     *
+     * @param riskProjectionUsername the username
+     */
+    public void setRiskProjectionUsername(String riskProjectionUsername) {
+        this.riskProjectionUsername = riskProjectionUsername;
+    }
+
+    /**
+     * Returns the RISK PROJECTION role's password.
+     *
+     * @return the password
+     */
+    public String getRiskProjectionPassword() {
+        return riskProjectionPassword;
+    }
+
+    /**
+     * Sets the RISK PROJECTION role's password.
+     *
+     * @param riskProjectionPassword the password
+     */
+    public void setRiskProjectionPassword(String riskProjectionPassword) {
+        this.riskProjectionPassword = riskProjectionPassword;
     }
 
     /**

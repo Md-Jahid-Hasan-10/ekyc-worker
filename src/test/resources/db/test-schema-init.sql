@@ -101,6 +101,66 @@ CREATE POLICY tenant_isolation ON workflow.audit_projection
 GRANT SELECT ON workflow.audit_projection TO ekyc_workflow_app;
 
 -- ---------------------------------------------------------------------------
+-- THE CASE ITSELF (worker task 9.4's risk-grade write-back; scenarios #8, #15).
+--
+-- `workflow.kyc_applications` is the API's table — it is created by
+-- ekyc-api's `workflow/V1__create_kyc_applications.sql`, and the API owns the
+-- `workflow` schema. But the worker's risk-grade write-back writes the
+-- COMPUTED GRADE onto it, and the worker's own migration
+-- `risk/V2__grant_risk_projection.sql` (plus the API's
+-- `workflow/V12__grant_risk_projection.sql`) grants on it.
+--
+-- So the fixture creates the table, exactly as the API's V1 would, and the
+-- worker's migration then grants on it. The columns, the constraints and the
+-- policy are the API's V1's, copied here. If they drift, the worker's
+-- projection update would fail against the real table — loudly, at the first
+-- evaluation — so a drift cannot go unnoticed.
+--
+-- THE TWO COLUMNS THE PROJECTION WRITES. `risk_score` and `risk_grade` are
+-- the two the risk module computed. They are the two the case carries.
+--
+-- THE STATUS COLUMN IS HERE AND THE PROJECTION CANNOT TOUCH IT. That is the
+-- whole security property, and it is asserted by the scenario test: the
+-- projection role holds a COLUMN-SCOPED UPDATE on exactly these two columns,
+-- so `status` is unreachable. A worker that could move a case from
+-- PENDING_MAKER to APPROVED is not a worker writing a risk grade.
+-- ---------------------------------------------------------------------------
+CREATE TABLE workflow.kyc_applications (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    client_id uuid NOT NULL,
+    session_id uuid NOT NULL,
+    customer_reference text,
+    status text NOT NULL CHECK (status IN (
+            'IN_PROGRESS', 'PENDING_MAKER', 'PENDING_CHECKER',
+            'ACCEPTED', 'REJECTED', 'FAILED', 'ABANDONED')),
+    review_model text NOT NULL CHECK (review_model IN (
+            'SINGLE', 'FOUR_EYES', 'RISK_BASED')),
+    risk_score numeric,
+    risk_grade text,
+    branch_code text,
+    completed_steps jsonb NOT NULL DEFAULT '[]'::jsonb,
+    failed_at_step text,
+    submitted_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT ck_kyc_applications_submitted_at
+        CHECK (submitted_at IS NOT NULL OR status = 'IN_PROGRESS'),
+    CONSTRAINT ck_kyc_applications_not_failed_under_review
+        CHECK (failed_at_step IS NULL OR status IN ('FAILED', 'ABANDONED'))
+);
+
+CREATE UNIQUE INDEX idx_kyc_applications_session
+    ON workflow.kyc_applications (session_id);
+
+ALTER TABLE workflow.kyc_applications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workflow.kyc_applications FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation ON workflow.kyc_applications
+    USING (client_id = NULLIF(current_setting('app.client_id', true), '')::uuid);
+
+GRANT SELECT, INSERT, UPDATE ON workflow.kyc_applications TO ekyc_workflow_app;
+
+-- ---------------------------------------------------------------------------
 -- The worker's nine capability schemas.
 -- ---------------------------------------------------------------------------
 CREATE ROLE ekyc_document_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
@@ -235,6 +295,44 @@ GRANT USAGE ON SCHEMA risk TO ekyc_risk_app;
 CREATE ROLE ekyc_risk_service LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 GRANT USAGE ON SCHEMA risk TO ekyc_risk_service;
+
+-- ---------------------------------------------------------------------------
+-- ekyc_risk_projection — the RISK-GRADE WRITER (worker task 9.4's write-back;
+-- scenarios #8 and #15).
+--
+-- A separate role from `ekyc_risk_service` above, and the separation is the
+-- point: the risk service's role evaluates a case and stores the result, and it
+-- holds NO privilege on `workflow` at all. Widening it would give the module
+-- that COMPUTES a grade the ability to DECIDE what the case says about it.
+--
+-- And the write it needs is NOT a table-level UPDATE. A whole-row UPDATE on
+-- workflow.kyc_applications would let the worker change `status`, and `status`
+-- is the workflow's authority. So this role holds a COLUMN-SCOPED UPDATE on
+-- exactly two columns — `risk_grade` and `risk_score` — and NOTHING else on
+-- that table. That grant is made by the API's
+-- workflow/V12__grant_risk_projection.sql, because the API owns that table.
+--
+-- ONE POOL, THREE SCHEMAS. The evaluation writes to risk.risk_results, to
+-- audit.audit_events and to workflow.kyc_applications, and those three writes
+-- must commit TOGETHER — a case carrying a grade that no risk result supports is
+-- exactly the case a regulator looks at. Two DataSources would mean two
+-- connections and two commits.
+--
+-- The table-level grants are NOT here — a GRANT on a table that does not exist
+-- yet FAILS, and this script runs BEFORE Flyway creates the tables. They live in
+-- the worker's risk/V2__grant_risk_projection.sql, in audit/V8, and in the API's
+-- workflow/V12__grant_risk_projection.sql.
+--
+-- IT ALSO DOES NOT BYPASS RLS. It is an ordinary application role the worker
+-- connects as; a BYPASSRLS version could write any tenant's risk grade with no
+-- tenant context at all.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_risk_projection LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA risk TO ekyc_risk_projection;
+-- THE AUDIT SCHEMA USAGE IS GRANTED BELOW, where the `audit` schema exists —
+-- a GRANT on a schema that does not exist yet FAILS, and the schemas are created
+-- further down this script.
 
 CREATE ROLE ekyc_notification_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
@@ -371,6 +469,16 @@ GRANT USAGE ON SCHEMA audit TO ekyc_ocr_service;
 -- AUDIT schema's own migration, because a GRANT on a table that does not exist yet
 -- fails and this script runs BEFORE Flyway creates it.
 GRANT USAGE ON SCHEMA audit TO ekyc_risk_service;
+
+-- The RISK PROJECTION's right on the AUDIT schema (worker task 9.4's write-back).
+--
+-- The projection role writes the evaluation's audit event alongside the result and
+-- the case's grade, so all three are ONE transaction. The table-level grants
+-- (SELECT, INSERT on audit.audit_events, and no UPDATE and no DELETE) are in the
+-- AUDIT schema's own migration — audit/V8__grant_risk_projection_audit.sql —
+-- because a GRANT on a table that does not exist yet fails and this script runs
+-- BEFORE Flyway creates it.
+GRANT USAGE ON SCHEMA audit TO ekyc_risk_projection;
 
 -- The RISK SERVICE's right on the OCR schema (worker task 9.4, scenario #15).
 --

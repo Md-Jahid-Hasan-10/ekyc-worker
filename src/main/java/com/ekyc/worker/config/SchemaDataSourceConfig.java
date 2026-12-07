@@ -8,6 +8,7 @@ import com.ekyc.worker.ocr.OcrCorrectionService;
 import com.ekyc.worker.risk.OcrRiskFlagSource;
 import com.ekyc.worker.risk.RiskFactorAssembler;
 import com.ekyc.worker.risk.RiskFactorService;
+import com.ekyc.worker.risk.RiskProjectionWriter;
 import com.ekyc.worker.risk.RiskService;
 import com.ekyc.worker.risk.RiskThresholdService;
 import com.ekyc.worker.risk.RiskWeightService;
@@ -575,21 +576,186 @@ public class SchemaDataSourceConfig {
     /**
      * The risk module's entry point.
      *
-     * <p>Wired with the risk service's own template, tenant context, audit writer and
-     * transaction template — all over ONE pool, so the risk result and its audit event
-     * commit together.
+     * <p><strong>WIRED OVER THE PROJECTION'S POOL, NOT THE RISK SERVICE'S.</strong> And
+     * that is the whole point of the projection pool.
+     *
+     * <p>The evaluation writes to {@code risk.risk_results}, to
+     * {@code audit.audit_events} and to {@code workflow.kyc_applications}. Those three
+     * writes must be ONE transaction, so they must be on ONE connection, so they must be
+     * on ONE DataSource instance — and the role that can perform all three is
+     * {@code ekyc_risk_projection}, because it is the only one with the column-scoped
+     * UPDATE on the case.
+     *
+     * <p>So this bean runs over {@code riskProjectionJdbcTemplate}. The
+     * {@code riskServiceJdbcTemplate} pool still exists and still serves the parts that do
+     NOT write to the case — the weight catalogue, the thresholds, the factor service — and
+     * those parts are read-mostly, so a separate transaction for them is harmless. But the
+     * EVALUATION itself runs here, because the evaluation is what has to commit together
+     * with the grade.
      */
     @Bean
     public RiskService riskService(
-            @Qualifier("riskServiceJdbcTemplate") JdbcTemplate jdbc,
-            @Qualifier("riskServiceTenantContext") TenantContext tenantContext,
+            @Qualifier("riskProjectionJdbcTemplate") JdbcTemplate jdbc,
+            @Qualifier("riskProjectionTenantContext") TenantContext tenantContext,
             RiskWeightService weightService,
             RiskThresholdService thresholdService,
-            @Qualifier("riskServiceAuditWriter") AuditEventWriter auditWriter,
-            @Qualifier("riskServiceTransactionTemplate") TransactionTemplate transactionTemplate,
-            ObjectMapper objectMapper) {
+            @Qualifier("riskProjectionAuditWriter") AuditEventWriter auditWriter,
+            @Qualifier("riskProjectionTransactionTemplate") TransactionTemplate transactionTemplate,
+            ObjectMapper objectMapper,
+            RiskProjectionWriter projectionWriter) {
         return new RiskService(jdbc, tenantContext, weightService, thresholdService,
-                auditWriter, transactionTemplate, objectMapper);
+                auditWriter, transactionTemplate, objectMapper, projectionWriter,
+                java.time.Clock.systemUTC());
+    }
+
+    // ---------------------------------------------------------------------------
+    //  THE RISK PROJECTION POOL (worker task 9.4's write-back — scenarios #8, #15).
+    //
+    //  WHY A SEPARATE POOL AND NOT THE RISK SERVICE'S.
+    //
+    //  The risk service's role (`ekyc_risk_service`) holds NO privilege on
+    //  `workflow` at all, and it must not: widening it would give the module
+    //  that COMPUTES a grade the ability to DECIDE what the case says about
+    //  it. And the write it needs is not a table-level UPDATE — a whole-row
+    //  UPDATE on `kyc_applications` would let the worker change `status`,
+    //  and `status` is the workflow's authority.
+    //
+    //  So the write-back runs on its OWN pool, as `ekyc_risk_projection`, a
+    //  role whose whole job is the risk grade.
+    //
+    //  WHY ONE POOL SERVES THREE SCHEMAS, AND WHY THAT IS THE POINT.
+    //
+    //  The role holds rights on `risk`, on `audit` and on `workflow`, and ONE
+    //  pool serves all three. Spring binds a transaction's connection by
+    //  DataSource INSTANCE, so three pools would mean three connections and
+    //  three commits — and the write-back would be a DUAL WRITE:
+    //
+    //    * the evaluation commits and the grade does not -> the case carries
+    //      no risk grade and looks unscored;
+    //    * the grade commits and the evaluation does not -> the case carries
+    //      a grade that NO risk result supports. **That is the worse one: a
+    //      case with an unsupported HIGH grade forces a review for no reason,
+    //      and a case with an unsupported LOW grade auto-rejects a customer
+    //      the engine never looked at.**
+    //
+    //  One pool, one transaction, three writes, one commit. This is the same
+    //  shape as the audit consumer (audit + shared + workflow) and the OCR
+    //  correction service (ocr + audit) — the third sanctioned exception to
+    //  "one role per schema", and the reason for it is always ATOMICITY.
+    //
+    //  THE ROLE'S RIGHTS ARE:
+    //
+    //    risk      SELECT on the configuration; SELECT, INSERT on results;
+    //              UPDATE (active) on the version tables
+    //    audit     SELECT, INSERT on audit.audit_events — and no UPDATE and
+    //              no DELETE, because the audit trail is append-only
+    //    workflow  UPDATE (risk_grade, risk_score) on kyc_applications — and
+    //              NOTHING ELSE: no SELECT, no INSERT, no DELETE, and no
+    //              whole-row UPDATE, so `status` is unreachable
+    //
+    //  The role is created by the API's `db/migration/roles/V1` (a role is a
+    //  cluster-wide object, so it belongs to the roles location, not to any
+    //  schema's series). Its `risk` rights are granted by the worker's
+    //  `risk/V2__grant_risk_projection.sql`, its `audit` rights by
+    //  `audit/V8__grant_risk_projection_audit.sql`, and its `workflow` rights
+    //  by the API's `workflow/V12__grant_risk_projection.sql` — because that
+    //  is the migration that owns the table.
+    // ---------------------------------------------------------------------------
+
+    /**
+     * The RISK PROJECTION's DataSource — the role that writes the computed grade onto
+     * the case.
+     *
+     * <p>ONE pool for {@code risk}, {@code audit} and {@code workflow}, so the evaluation,
+     * its audit event and the case's grade are ONE transaction.
+     */
+    @Bean
+    public DataSource riskProjectionDataSource(SchemaDataSourceProperties properties) {
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setPoolName("ekyc-worker-risk-projection-pool");
+        dataSource.setJdbcUrl(properties.getUrl());
+        dataSource.setUsername(properties.getRiskProjectionUsername());
+        dataSource.setPassword(properties.getRiskProjectionPassword());
+        dataSource.setMaximumPoolSize(properties.getMaximumPoolSize());
+        dataSource.setMinimumIdle(properties.getMinimumIdle());
+        dataSource.setConnectionTimeout(properties.getConnectionTimeoutMs());
+        // The search path is a convenience, not the boundary — every statement in the
+        // projection path is schema-qualified anyway. The boundary is the role's grants.
+        dataSource.setSchema("risk");
+        return dataSource;
+    }
+
+    /**
+     * The transaction manager over the RISK PROJECTION's DataSource.
+     *
+     * <p>Built over the SAME DataSource instance the templates use — Spring keys the
+     * thread-bound connection by DataSource instance, so a transaction manager over a
+     * different instance would put the result, its audit event and the case's grade on
+     * three separate connections.
+     */
+    @Bean
+    public PlatformTransactionManager riskProjectionTransactionManager(
+            @Qualifier("riskProjectionDataSource") DataSource riskProjectionDataSource) {
+        return new DataSourceTransactionManager(riskProjectionDataSource);
+    }
+
+    /**
+     * The RISK PROJECTION's {@link JdbcTemplate}, over the projection's DataSource.
+     */
+    @Bean
+    public JdbcTemplate riskProjectionJdbcTemplate(
+            @Qualifier("riskProjectionDataSource") DataSource riskProjectionDataSource) {
+        return new JdbcTemplate(riskProjectionDataSource);
+    }
+
+    /**
+     * The transaction template the risk projection runs its write-back in.
+     */
+    @Bean
+    public TransactionTemplate riskProjectionTransactionTemplate(
+            @Qualifier("riskProjectionTransactionManager")
+                    PlatformTransactionManager riskProjectionTransactionManager) {
+        return new TransactionTemplate(riskProjectionTransactionManager);
+    }
+
+    /**
+     * The tenant-context helper the risk projection uses.
+     *
+     * <p>Over the projection's DataSource, so the {@code set_config} it runs lands on the
+     * transaction's own connection — the one the RLS policy governs.
+     */
+    @Bean
+    public TenantContext riskProjectionTenantContext(
+            @Qualifier("riskProjectionJdbcTemplate") JdbcTemplate jdbc) {
+        return new TenantContext(jdbc);
+    }
+
+    /**
+     * The RISK PROJECTION's audit writer.
+     *
+     * <p>A SECOND instance of the audit writer PORT, over the projection's OWN pool — for
+     * the same reason the OCR and screening services have their own: the consumer's
+     * writer is over a different pool, and using it here would put the evaluation's audit
+     * event on a DIFFERENT CONNECTION from the evaluation itself.
+     *
+     * <p>It is a SECOND instance of the same port, not a second implementation. The
+     * {@link AuditHashChain} is shared, so the hash chain is computed identically
+     * whichever writer wrote the row.
+     */
+    @Bean
+    public AuditEventWriter riskProjectionAuditWriter(
+            @Qualifier("riskProjectionJdbcTemplate") JdbcTemplate jdbc,
+            AuditHashChain auditHashChain) {
+        return new AuditService(jdbc, auditHashChain);
+    }
+
+    /**
+     * The writer that puts the computed grade onto the case.
+     */
+    @Bean
+    public RiskProjectionWriter riskProjectionWriter(
+            @Qualifier("riskProjectionJdbcTemplate") JdbcTemplate jdbc) {
+        return new RiskProjectionWriter(jdbc);
     }
 
     /**

@@ -104,6 +104,7 @@ public class RiskService {
     private final AuditEventWriter auditWriter;
     private final TransactionTemplate transactionTemplate;
     private final ObjectMapper objectMapper;
+    private final RiskProjectionWriter projectionWriter;
     private final Clock clock;
 
     /**
@@ -144,6 +145,42 @@ public class RiskService {
                         TransactionTemplate transactionTemplate,
                         ObjectMapper objectMapper,
                         Clock clock) {
+        this(jdbc, tenantContext, weightService, thresholdService, auditWriter,
+                transactionTemplate, objectMapper, null, clock);
+    }
+
+    /**
+     * Creates the risk service with the projection writer — the half that writes the
+     * computed grade onto the CASE.
+     *
+     * <p><strong>WHY THE PROJECTION WRITER IS A COLLABORATOR AND NOT A DEPENDENCY OF THE
+     * EVALUATION.</strong> The evaluation and the projection are one TRANSACTION, but they
+     * are two different WRITES, and the projection is conditional: there is a case to write
+     * onto only when the evaluation was made against one. A provisional evaluation against a
+     * session that has not yet become a case has nothing to project onto.
+     *
+     * <p>So the projection writer is OPTIONAL here — {@code null} means "do not project" —
+     * and the constructor that takes it is the one the production wiring uses.
+     *
+     * @param jdbc              the {@link JdbcTemplate} bound to the {@code risk} schema's role
+     * @param tenantContext     the tenant-context helper, over the same pool
+     * @param weightService     the weight catalogue
+     * @param thresholdService  the threshold catalogue
+     * @param auditWriter       the audit writer, over the same pool
+     * @param transactionTemplate the transaction template, over the same pool
+     * @param objectMapper      the mapper used to serialise the factor snapshot
+     * @param projectionWriter  the writer that puts the grade onto the case, or null
+     * @param clock             the clock
+     */
+    public RiskService(JdbcTemplate jdbc,
+                        TenantContext tenantContext,
+                        RiskWeightService weightService,
+                        RiskThresholdService thresholdService,
+                        AuditEventWriter auditWriter,
+                        TransactionTemplate transactionTemplate,
+                        ObjectMapper objectMapper,
+                        RiskProjectionWriter projectionWriter,
+                        Clock clock) {
         this.jdbc = jdbc;
         this.tenantContext = tenantContext;
         this.weightService = weightService;
@@ -151,6 +188,7 @@ public class RiskService {
         this.auditWriter = auditWriter;
         this.transactionTemplate = transactionTemplate;
         this.objectMapper = objectMapper;
+        this.projectionWriter = projectionWriter;
         this.clock = clock;
     }
 
@@ -235,6 +273,15 @@ public class RiskService {
      * audit event for a result that does not exist is an event about nothing. They are
      * one transaction, over one pool.
      *
+     * <p><strong>AND WHY THE GRADE REACHES THE CASE IN THE SAME TRANSACTION.</strong> The
+     * computed grade is written onto the case by {@link RiskProjectionWriter}, inside the
+     * same transaction. Before this, the chain had a missing last link —
+     * {@code ocr.ocr_risk_flags → risk.risk_results → ??? → kyc_applications.risk_grade} —
+     * and a case the reviewer saw carried no risk grade at all. The API cannot read the
+     * {@code risk} schema, so the grade must be pushed; and it must be pushed in the same
+     * transaction, because a case carrying a grade that no risk result supports is exactly
+     * the case a regulator looks at.
+     *
      * <p><strong>WHY THE SESSION IS RECORDED ALONGSIDE THE APPLICATION.</strong> Because
      * the score was computed against the reading that belonged to that session, and
      * scenario #15 says the risk scoring sees the ORIGINAL read. Without the session,
@@ -297,6 +344,42 @@ public class RiskService {
                             "grade", result.grade().storedValue(),
                             "requiresHumanReview", result.requiresHumanReview(),
                             "missingFactors", result.missing())));
+
+            // -------------------------------------------------------------------
+            //  AND THE GRADE REACHES THE CASE.
+            //
+            //  **INSIDE THE TRANSACTION, AND THAT IS THE WHOLE POINT.** The
+            //  result, its audit event and the case's grade are one transaction:
+            //  they commit together or not at all.
+            //
+            //  The two failures that separate-transaction write-back would
+            //  allow are both bad, and the second is the worse:
+            //
+            //    * the evaluation commits and the grade does not -> the case
+            //      carries no risk grade, and it looks to a reviewer like a
+            //      case that was never scored;
+            //    * the grade commits and the evaluation does not -> the case
+            //      carries a grade that NO risk result supports. **A case with
+            //      an unsupported HIGH grade forces a review for no reason, and
+            //      a case with an unsupported LOW grade auto-rejects a customer
+            //      the engine never looked at.** In a regulated product the
+            //      second is the one that reaches the wrong customer.
+            //
+            //  A writer that cannot see its own input cannot be trusted with
+            //  the output — so the writer holds the risk-side rights too, one
+            //  pool serves risk + audit + workflow, and this is one statement
+            //  on one connection.
+            //
+            //  **ONLY WHEN THERE IS A CASE TO WRITE ONTO.** A provisional
+            //  evaluation may be made against a session that has not yet
+            //  become a case, and then there is nothing to project onto. The
+            //  evaluation still stands — it is a real result about a real
+            //  reading — so this is not an error.
+            // -------------------------------------------------------------------
+            if (projectionWriter != null && applicationId != null) {
+                projectionWriter.project(
+                        clientId, applicationId, result.grade(), result.score());
+            }
 
             return new RiskEvaluation(resultId, evaluationType, result);
         });

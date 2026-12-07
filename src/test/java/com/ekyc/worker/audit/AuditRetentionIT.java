@@ -15,6 +15,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
@@ -486,6 +488,29 @@ class AuditRetentionIT {
      *
      * <p>Written as the owner rather than through the writer, because the test needs to
      * control the row's age exactly, and the hash chain is not what this test is about.
+     *
+     * <p>**THE SEQUENCE NUMBER IS DETERMINISTIC AND MONOTONIC PER CLIENT, AND THAT
+     * IS NOT COSMETIC.** The schema says so: `sequence_number` is unique and monotonic
+     * per `client_id`, and the production writer computes it with a LOCKED counter —
+     * {@code AuditService.append} takes a lock rather than doing
+     * {@code max(sequence_number) + 1}. This helper used to draw a RANDOM number in
+     * [0, 1,000,000) instead, which:
+     *
+     * <ul>
+     *   <li>breaks the schema's own contract — the column is meant to be monotonic, and
+     *       a random draw is not;</li>
+     *   <li>and made the test FLAKY: the unique constraint
+     *       {@code idx_audit_chain (client_id, sequence_number)} could be violated by a
+     *       collision, and the test that writes 25 events for one client has a
+     *       birthday-collision probability of about 0.03% — small, but it fails a CI
+     *       run every few hundred. Measured: this exact failure was seen in the full
+     *       suite, as {@code duplicate key value violates unique constraint
+     *       "idx_audit_chain"}, and the test passed when run alone.</li>
+     * </ul>
+     *
+     * <p>A test that fails a few runs in a hundred is a test that costs a team's
+     * afternoon, so the sequence is now a per-client counter — which is also what the
+     * production column means.
      */
     private void writeEvent(UUID clientId, Instant occurredAt) {
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -501,14 +526,15 @@ class AuditRetentionIT {
             throw new AssertionError(e);
         }
 
+        long sequence = nextSequenceNumber(clientId);
+
         try (Connection connection = ownerConnection();
                 Statement statement = connection.createStatement()) {
             statement.executeUpdate(
                     "INSERT INTO audit.audit_events (event_id, client_id, sequence_number, "
                             + "event_type, action, actor_type, actor_id, payload, payload_hash, "
                             + "occurred_at, previous_hash, event_hash) VALUES ("
-                            + "gen_random_uuid(), '" + clientId + "', "
-                            + Math.abs(UUID.randomUUID().getMostSignificantBits() % 1000000)
+                            + "gen_random_uuid(), '" + clientId + "', " + sequence
                             + ", 'DOCUMENT_UPLOADED', 'DOCUMENT_UPLOADED', 'USER', 'user-42', "
                             + "'" + canonicalPayload + "'::jsonb, '"
                             + sha256(canonicalPayload) + "', "
@@ -518,6 +544,23 @@ class AuditRetentionIT {
             throw new AssertionError(e);
         }
     }
+
+    /**
+     * The next sequence number for a client — monotonic, per client, and never reused.
+     *
+     * <p>Computed from the rows already written for that client, so it matches what the
+     * production column means: the chain continues where it left off. Two clients have
+     * two independent chains, exactly as the schema's unique constraint says — the key
+     * is {@code (client_id, sequence_number)}, so the same number for two clients is
+     * not a collision.
+     */
+    private long nextSequenceNumber(UUID clientId) {
+        return sequenceNumbers.computeIfAbsent(clientId, key -> new AtomicLong())
+                .incrementAndGet();
+    }
+
+    /** The per-client sequence counter. One per client, and monotonic within it. */
+    private final Map<UUID, AtomicLong> sequenceNumbers = new ConcurrentHashMap<>();
 
     private static String sha256(String value) {
         try {
