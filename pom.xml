@@ -113,27 +113,43 @@
         <!--
             The Prometheus registry — task 9.13.
 
-            This does NOT give the worker an HTTP endpoint. The worker still has no
-            servlet stack and still exposes no HTTP port. What it does is make the
-            MeterRegistry Prometheus-shaped, so that the meters the platform registers
-            are named and labelled the way Prometheus expects.
+            THIS IS THE REGISTRY THE WORKER'S METRICS END UP IN, AND IT IS NOT
+            INERT.
 
-            WHY IT IS NEEDED WHEN THE METRICS LEAVE OVER JMX.
+            `PrometheusMetricsEndpoint` (src/main/java/com/ekyc/worker/observability/
+            PrometheusMetricsEndpoint.java) serves this registry's own scrape text over HTTP
+            on port 9405, and Prometheus scrapes it there. The registry is what
+            holds the meter name and the TAGS AS STRUCTURED DATA, and therefore
+            what makes the metric names and labels match what the recording rules
+            and the dashboards read.
 
-            Micrometer's JMX bridge publishes every meter as an MBean whose name is
-            derived from the meter's own name and tags. A meter registered as
-            `ekyc.outbox.unpublished.rows` with a `topic` tag becomes an MBean with a
-            `topic` key property — and the JMX exporter turns those key properties
-            into Prometheus labels. Without a Prometheus registry the meters are
-            still published over JMX, but the JMX exporter's own naming rules are
-            what decide the metric names, and they do not know about the platform's
-            naming conventions.
+            WHY THE JMX ROUTE CANNOT DO THIS JOB.
 
-            With the registry present, the platform's metric names and tag keys are
-            the SAME on both deployables: the API serves them over HTTP from this
-            registry, and the worker serves them over JMX from it. One set of names
-            for the whole platform means a dashboard panel does not have to know
-            which side it is looking at.
+            The worker also exports over JMX, via the Prometheus JMX exporter java
+            agent on port 9404 — and that route serves the KAFKA CLIENT's own
+            MBeans, which Micrometer does not re-export. It cannot serve the
+            platform's own meters, and the reason is structural rather than a
+            configuration mistake: Micrometer's JMX registry flattens a tagged
+            meter into ONE MBean NAME (`ekyc.dlt.messages` tagged `domain=document`
+            becomes `metrics:name=ekycDltMessages.domain.document,type=meters`), and
+            the JMX exporter cannot turn text baked into a name back into a label.
+
+            Measured consequence, on the running worker before this endpoint
+            existed:
+
+              JMX exporter metric families: 49
+              ekyc_* metrics:                 0
+
+            and the JMX route's best possible output for a tagged meter is
+            `ekyc_ekycDltMessages_domain_document` — a high-cardinality metric NAME
+            with no labels — while the rule reads
+            `ekyc_dlt_messages_total{domain="document"}`. Those are different
+            metrics, not different spellings.
+
+            This dependency does NOT give the worker a servlet stack, a Spring MVC
+            endpoint, an actuator web endpoint or a `server.port`. The endpoint is
+            the JDK's own `com.sun.net.httpserver.HttpServer` with one read-only
+            `GET /metrics`. The worker remains a non-web application.
         -->
         <dependency>
             <groupId>io.micrometer</groupId>

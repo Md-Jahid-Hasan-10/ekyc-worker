@@ -26,16 +26,21 @@
 # ---------------------------------------------------------------------------------------
 # WHAT MICROMETER ALREADY DOES, AND WHY MOST OF THIS FILE IS NOT ABOUT IT
 #
-# Micrometer's own JMX bridge (MicrometerMBeanServer) publishes every meter the
-# application registers under its PROPER Prometheus name: `jvm_memory_used_bytes`,
-# `process_open_fds`, `hikaricp_connections_pending`, and — for the platform's
-# own meters — whatever name and tags the meter was registered with.
+# Micrometer's JMX registry publishes every meter the application registers under
+# its PROPER Prometheus name: `jvm_memory_used_bytes`, `process_open_fds`,
+# `hikaricp_connections_pending`, and — for the platform's own meters —
+# whatever name and tags the meter was registered with. So the rules below are
+# deliberately NARROW: they cover only the MBeans that Micrometer does NOT
+# publish, which are the KAFKA CLIENT's own MBeans (Kafka's clients register JMX
+# MBeans directly and Micrometer does not re-export them).
 #
-# That bridge was verified against a running worker, and its output is correct
-# without a single rule in this file. So the rules below are deliberately
-# NARROW: they cover only the MBeans that Micrometer does NOT publish, which are
-# the KAFKA CLIENT's own MBeans (Kafka's clients register JMX MBeans directly
-# and Micrometer does not re-export them).
+# BUT MICROMETER'S METERS MUST BE READABLE IN THE FIRST PLACE, and that is a
+# question about `includeObjectNames`, not about the rules. The exporter only
+# looks at the MBeans whose ObjectName matches that list, and Micrometer's
+# meters live in the `metrics` domain. An earlier version of this file omitted
+# that domain, and the result was that every `ekyc_*` metric was invisible to
+# Prometheus while the scrape itself succeeded — the failure mode with no
+# symptom. See the `metrics:*` entry in `includeObjectNames` below.
 #
 # ---------------------------------------------------------------------------------------
 # WHY THERE IS NO CATCH-ALL RULE
@@ -66,13 +71,67 @@
 # under its default name, which is what the exporter does with everything it
 # finds.
 includeObjectNames:
+  # --- Micrometer's OWN meters ---
+  #
+  # THE DOMAIN IS `metrics`, NOT `micrometer`. This was measured, not assumed:
+  # registering a counter on a `JmxMeterRegistry` and then listing the platform
+  # MBean server produced
+  #
+  #   metrics:name=ekycTestCounter.tag.v,type=meters
+  #   metrics:name=ekycTestTimer,type=timers
+  #
+  # and the full domain set was
+  #   [JMImplementation, com.sun.management, java.lang, java.nio,
+  #    java.util.logging, jdk.management.jfr, metrics]
+  #
+  # There is no `micrometer` domain. A filter that listed one would match nothing
+  # and would look correct while exporting zero application metrics.
+  #
+  # WHY THIS ENTRY WAS MISSING, AND WHAT IT COST. The comment block at the top
+  # of this file claimed that "Micrometer's own JMX bridge publishes every meter
+  # ... verified against a running worker, and its output is correct without a
+  # single rule in this file". That verification was never performed against the
+  # FILTERED exporter. It was true of the MBean server, and false of this file's
+  # `includeObjectNames` — which lists only the Kafka and Hikari domains, so
+  # every `metrics:*` MBean was excluded before any rule could see it.
+  #
+  # MEASURED BEFORE THE FIX: the exporter served 44 metric families, every one
+  # of them JDK-internal (`jvm_memory_used_bytes`, `jvm_gc_*`, `process_*`), with
+  # ZERO `ekyc_*`, ZERO `hikaricp_*` and `jmx_scrape_cached_beans = 0`. The
+  # platform's own metrics were absent from Prometheus, and nothing reported it:
+  # the scrape succeeded, the target was UP, and the dashboard's panels were
+  # empty.
+  #
+  # This entry is what makes the meters readable. No rule below renames them —
+  # they are exported under their own names, which is what Micrometer's
+  # `JmxMeterRegistry` + Dropwizard naming already produces in Prometheus form.
+  - "metrics:*"
+
   # --- The Kafka client's own MBeans ---
   #
   # The consumer and the producer register these directly. Micrometer does not
-  # re-export them, so without these two entries the consumer lag — the single
-  # most important number on the "THE WORKER" dashboard — would not exist.
+  # re-export them, so without these entries the consumer lag — the single most
+  # important number on the "THE WORKER" dashboard — would not exist.
+  #
+  # THE PER-PARTITION ENTRY IS NOT OPTIONAL, AND `client-id=*` ALONE DOES NOT
+  # COVER IT.
+  #
+  # An ObjectName pattern matches the WHOLE ObjectName, key by key. The
+  # per-partition MBean is
+  #
+  #   kafka.consumer:type=consumer-fetch-manager-metrics,client-id=X,topic=Y,partition=0
+  #
+  # and the pattern `kafka.consumer:type=consumer-fetch-manager-metrics,client-id=*`
+  # has only TWO key properties — it therefore does NOT match an ObjectName that
+  # has four. Measured against the live MBean server, the per-partition lag was
+  # invisible to the exporter for exactly this reason, on top of the rule
+  # pointing at a MBean type that does not exist.
+  #
+  # The `topic=*` entry below covers the per-topic aggregate MBean, and the
+  # `partition=*` entry covers the per-partition ones.
   - "kafka.consumer:type=consumer-fetch-manager-metrics,client-id=*"
-  - "kafka.consumer:type=consumer-manager-metrics,client-id=*"
+  - "kafka.consumer:type=consumer-fetch-manager-metrics,client-id=*,topic=*"
+  - "kafka.consumer:type=consumer-fetch-manager-metrics,client-id=*,topic=*,partition=*"
   - "kafka.producer:type=producer-metrics,client-id=*"
   - "kafka.server:type=broker-topic-metrics,name=*"
   - "kafka.controller:type=controller-metrics,name=*"
@@ -102,53 +161,95 @@ rules:
   #
   # `records-lag-max` is the lag of the WORST partition, which is the number that
   # matters: a consumer group is caught up when every partition is caught up.
-  # `records-lag` is the TOTAL across partitions, and the two are different
-  # questions — the total can be large while no single partition is stuck.
   #
   # The rule below matches `records-lag-max` SPECIFICALLY. An earlier version
   # matched `records-lag` and was then applied to the `records-lag-max` attribute,
   # because the pattern was a prefix — so the exported "lag" was the max-partition
   # lag under a name that said it was the total.
-  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>records-lag-max'
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=([^,]+)><>records-lag-max'
     name: kafka_consumer_fetch_records_lag_max
-    labels:
-      client_id: "$1"
-    type: GAUGE
-
-  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>records-lag'
-    name: kafka_consumer_fetch_records_lag
     labels:
       client_id: "$1"
     type: GAUGE
 
   # --- The lag PER TOPIC ---
   #
-  # The rules above give the consumer's TOTAL lag, across every topic it
-  # consumes. That is a number, but it is not a diagnosis: "the worker is 5000
-  # messages behind" does not say WHICH topic is behind, and the topic is what
-  # the operator needs — the worker's DLT for one domain is empty while
-  # another's is filling.
+  # "the worker is 5000 messages behind" does not say WHICH topic is behind, and
+  # the topic is what the operator needs — the worker's DLT for one domain is
+  # empty while another's is filling.
   #
-  # The per-topic lag lives in a DIFFERENT MBean. The Kafka client registers one
-  # `consumer-manager-metrics` MBean per topic-partition, with `client-id` and
-  # `topic` as key properties, and its `records-lag` attribute is that
-  # partition's lag.
+  # WHERE THE PER-PARTITION LAG ACTUALLY LIVES. This rule was WRONG for a long
+  # time, and the wrongness was invisible: the scrape succeeded, the target was
+  # UP, and the metric was simply never there.
+  #
+  # The old pattern was
+  #
+  #   kafka.consumer<type=consumer-manager-metrics, client-id=([^,]+), topic=([^,]+)><>records-lag
+  #
+  # There is NO `consumer-manager-metrics` MBean. Measured on the running worker
+  # by listing the live MBean server (JMX over RMI), the consumer's MBeans are:
+  #
+  #   kafka.consumer:type=consumer-fetch-manager-metrics,client-id=<id>
+  #   kafka.consumer:type=consumer-fetch-manager-metrics,client-id=<id>,topic=audit_event
+  #   kafka.consumer:type=consumer-fetch-manager-metrics,client-id=<id>,topic=audit_event,partition=0
+  #   kafka.consumer:type=consumer-fetch-manager-metrics,client-id=<id>,topic=audit_event,partition=1
+  #   kafka.consumer:type=consumer-fetch-manager-metrics,client-id=<id>,topic=audit_event,partition=2
+  #   kafka.consumer:type=consumer-coordinator-metrics,client-id=<id>
+  #   kafka.consumer:type=consumer-metrics,client-id=<id>
+  #   kafka.consumer:type=consumer-node-metrics,client-id=<id>,node-id=node-1
+  #   kafka.consumer:type=app-info,client-id=<id>
+  #
+  # No `consumer-manager-metrics` anywhere. And the aggregate fetch-manager
+  # MBean (the one with only `client-id`) does NOT have a `records-lag`
+  # attribute at all — its attributes are:
+  #
+  #   bytes-consumed-rate, bytes-consumed-total, fetch-latency-avg,
+  #   fetch-latency-max, fetch-rate, fetch-size-avg, fetch-size-max,
+  #   fetch-throttle-time-avg, fetch-throttle-time-max, fetch-total,
+  #   records-consumed-rate, records-consumed-total, records-lag-max,
+  #   records-lead-min, records-per-request-avg
+  #
+  # The per-PARTITION MBean is the one that has `records-lag`:
+  #
+  #   preferred-read-replica, records-lag, records-lag-avg, records-lag-max,
+  #   records-lead, records-lead-avg, records-lead-min
+  #
+  # So the pattern below has to match the fetch-manager type AND carry the
+  # `partition` key property, because the exporter's match string is the
+  # domain followed by the key properties IN OBJECTNAME ORDER.
   #
   # `topic` is a LOW-CARDINALITY label here: it is the platform's handful of
   # topic names, not a per-request value. That is what makes it safe to label
   # by — a topic name is bounded by the number of domains the platform has.
   #
-  # The partition is deliberately NOT a label. A topic with twelve partitions
-  # would produce twelve series, and the dashboard wants the topic's total —
-  # which the recording rule computes with a `sum by (topic)`.
-  - pattern: 'kafka.consumer<type=consumer-manager-metrics, client-id=(.+), topic=(.+)><>records-lag'
+  # The partition IS matched but deliberately NOT a label. A topic with twelve
+  # partitions would produce twelve series, and the dashboard wants the topic's
+  # total — which the recording rule computes with a `sum by (topic)`.
+  #
+  # WHY EVERY CAPTURE IS `([^,]+)` AND NOT `(.+)`. The exporter's match string
+  # concatenates the key properties with ", ", so a `(.+)` capture of the
+  # client-id runs PAST the end of the client-id and swallows the following key
+  # properties. Measured on the running worker, with `(.+)`:
+  #
+  #   kafka_consumer_fetch_records_lag_max{client_id="consumer-ekyc-audit-consumer-1"} 0.0
+  #   kafka_consumer_fetch_records_lag_max{client_id="consumer-ekyc-audit-consumer-1, topic=audit_event, partition=0"} 0.0
+  #   kafka_consumer_fetch_records_lag_max{client_id="consumer-ekyc-audit-consumer-1, topic=audit_event, partition=1"} 0.0
+  #   kafka_consumer_fetch_records_lag_max{client_id="consumer-ekyc-audit-consumer-1, topic=audit_event, partition=2"} 0.0
+  #
+  # Four series for one metric, three of them with a CORRUPTED client_id that
+  # has ", topic=..." baked into it. A `client_id` label is supposed to name a
+  # consumer; a label value that contains a comma-separated key list is not one.
+  #
+  # `([^,]+)` stops at the comma, so the aggregate rule matches only the MBean
+  # that has `client-id` and nothing else, and the label is the client id.
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=([^,]+), topic=([^,]+), partition=([^,]+)><>records-lag'
     name: kafka_consumer_topic_records_lag
     labels:
       client_id: "$1"
       topic: "$2"
     type: GAUGE
 
-  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>records-consumed-total'
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=([^,]+)><>records-consumed-total'
     name: kafka_consumer_fetch_records_consumed_total
     labels:
       client_id: "$1"
@@ -156,14 +257,14 @@ rules:
     type: COUNTER
 
   # The fetch latency, in seconds. The Kafka client reports milliseconds.
-  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>fetch-latency-avg'
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=([^,]+)><>fetch-latency-avg'
     name: kafka_consumer_fetch_latency_seconds
     labels:
       client_id: "$1"
     type: GAUGE
     valueFactor: 0.001
 
-  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>fetch-total-time'
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=([^,]+)><>fetch-total-time'
     name: kafka_consumer_fetch_total_time_seconds
     labels:
       client_id: "$1"
@@ -171,20 +272,20 @@ rules:
     type: COUNTER
     valueFactor: 0.001
 
-  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>records-per-second-avg'
+  - pattern: 'kafka.consumer<type=consumer-fetch-manager-metrics, client-id=([^,]+)><>records-per-second-avg'
     name: kafka_consumer_records_per_second_avg
     labels:
       client_id: "$1"
     type: GAUGE
 
   # --- The Kafka producer ---
-  - pattern: 'kafka.producer<type=producer-metrics, client-id=(.+)><>records-per-second-avg'
+  - pattern: 'kafka.producer<type=producer-metrics, client-id=([^,]+)><>records-per-second-avg'
     name: kafka_producer_records_per_second_avg
     labels:
       client_id: "$1"
     type: GAUGE
 
-  - pattern: 'kafka.producer<type=producer-metrics, client-id=(.+)><>record-send-rate'
+  - pattern: 'kafka.producer<type=producer-metrics, client-id=([^,]+)><>record-send-rate'
     name: kafka_producer_record_send_rate
     labels:
       client_id: "$1"

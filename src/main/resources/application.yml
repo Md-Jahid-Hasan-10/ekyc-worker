@@ -677,6 +677,30 @@ ekyc:
   # ---------------------------------------------------------------------------
   outbox:
     poll-interval-ms: ${EKYC_OUTBOX_POLL_INTERVAL_MS:500}
+  # ---------------------------------------------------------------------------
+  # THE METRICS ENDPOINT.
+  #
+  # The worker publishes its Micrometer registry on 9405, and Prometheus scrapes it
+  # there. 9404 is the JMX exporter's port and carries the KAFKA CLIENT's own
+  # metrics; 9405 carries the platform's own ekyc_* meters. Two ports, two targets,
+  # one job — and the Kafka path is not disturbed.
+  #
+  # WHY 9405 IS NOT 9404: the JMX exporter serves the Kafka client's MBeans, which
+  # Micrometer does not re-export, and that already works. The platform's own meters
+  # cannot ride that route: Micrometer's JMX registry flattens a tagged meter into
+  # one MBean NAME, and the exporter cannot turn text in a name back into a label.
+  # Measured before this endpoint existed: 49 metric families on 9404, and ZERO of
+  # them ekyc_*.
+  #
+  # WHY THIS IS NOT A WEB APPLICATION: it is the JDK's com.sun.net.httpserver, not
+  # a servlet container. There is no Spring MVC, no actuator web endpoint, no
+  # security filter chain, and no spring-boot-starter-web. One read-only
+  # GET /metrics, and nothing else.
+  #
+  # Set it to a negative value to turn the endpoint off.
+  # ---------------------------------------------------------------------------
+  metrics:
+    port: ${EKYC_METRICS_PORT:9405}
 
 # The worker exposes NO HTTP port.
 #
