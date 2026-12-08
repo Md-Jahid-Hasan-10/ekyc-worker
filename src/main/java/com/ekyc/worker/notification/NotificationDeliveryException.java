@@ -14,8 +14,20 @@ package com.ekyc.worker.notification;
  * message about their KYC decision, and a provider's error message sometimes quotes what
  * it was trying to send — which would put a customer notification into the worker's log
  * lines.
+ *
+ * <p><strong>AND WHY IT CARRIES A FAILURE KIND.</strong> Because MASTER.md task 10.4
+ * requires that "a number that cannot be delivered, an invalid number, a provider
+ * outage" each map to "a specific reason code", and because an operator reading a log
+ * line that says only "the provider refused the message" cannot tell whether to retry
+ * the send or to phone the bank. The kind is the specific reason code; the message is
+ * the provider's own wording, which goes into the log next to it.
  */
 public class NotificationDeliveryException extends RuntimeException {
+
+    /**
+     * The kind of failure.
+     */
+    private final NotificationProviderFailure failure;
 
     /**
      * Creates the exception.
@@ -23,7 +35,7 @@ public class NotificationDeliveryException extends RuntimeException {
      * @param message the provider's reason, safe to log
      */
     public NotificationDeliveryException(String message) {
-        super(message);
+        this(message, NotificationProviderFailure.TRANSIENT, null);
     }
 
     /**
@@ -33,6 +45,42 @@ public class NotificationDeliveryException extends RuntimeException {
      * @param cause   the underlying failure
      */
     public NotificationDeliveryException(String message, Throwable cause) {
+        this(message, NotificationProviderFailure.TRANSIENT, cause);
+    }
+
+    /**
+     * Creates the exception.
+     *
+     * @param message the provider's reason, safe to log
+     * @param failure the kind of failure
+     */
+    public NotificationDeliveryException(String message,
+                                         NotificationProviderFailure failure) {
+        this(message, failure, null);
+    }
+
+    /**
+     * Creates the exception.
+     *
+     * @param message the provider's reason, safe to log
+     * @param failure the kind of failure
+     * @param cause   the underlying failure
+     */
+    public NotificationDeliveryException(String message,
+                                         NotificationProviderFailure failure,
+                                         Throwable cause) {
         super(message, cause);
+        this.failure = failure == null
+                ? NotificationProviderFailure.TRANSIENT
+                : failure;
+    }
+
+    /**
+     * The kind of failure.
+     *
+     * @return the kind
+     */
+    public NotificationProviderFailure failure() {
+        return failure;
     }
 }

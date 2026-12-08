@@ -62,6 +62,29 @@ public class NotificationTemplates {
     public static final String RESUME_LINK = "journey.resumeLink";
 
     /**
+     * The template key for the SHORT resume link — the one that fits in one SMS
+     * segment.
+     *
+     * <p><strong>WHY THERE IS A SECOND RESUME TEMPLATE RATHER THAN A SHORTER ONE.</strong>
+     * Because the two channels have different budgets and the SAME link. The email
+     * carries the full body, which explains that the link is single-use and expires in
+     * 24 hours. The SMS cannot: a Bangla body is UCS-2, so its budget is 70 characters
+     * for ONE segment, and the full body's instruction text alone is 106 characters —
+     * over the limit before any link is added.
+     *
+     * <p>So the SMS gets its own body: the link, a short instruction, and nothing
+     * else. The expiry is ENFORCED SERVER-SIDE by the API when the link is redeemed,
+     * so stating it in the message is information, not a mechanism — and it is
+     * information the customer can afford to lose but the platform cannot afford to
+     * spend 62 characters on.
+     *
+     * <p><strong>AND WHY THE LINK IS STILL THE CREDENTIAL HERE.</strong> Because this
+     * template carries the same resume token, and it gets its own LOG body for the same
+     * reason {@link #RESUME_LINK} does. See {@link #carriesCredential(String)}.
+     */
+    public static final String RESUME_LINK_SHORT = "journey.resumeLinkShort";
+
+    /**
      * The locale used when the customer's locale is not one this set carries.
      */
     public static final String FALLBACK_LOCALE = "bn";
@@ -222,7 +245,40 @@ public class NotificationTemplates {
                 "bn", "আপনার পরিচয় যাচাই চালিয়ে যান। "
                         + "এই লিঙ্কটি একবার ব্যবহার করা যাবে এবং ২৪ ঘণ্টার মধ্যে এর মেয়াদ শেষ হবে।"));
 
-        return new NotificationTemplates(bodies, allowed, logBodies, Set.of(RESUME_LINK));
+        // --- The SHORT resume link -------------------------------------------------
+        //
+        // THE ONE THAT FITS IN ONE SMS SEGMENT.
+        //
+        // The full body above cannot. A Bangla body is UCS-2, so its budget is 70
+        // characters for a single segment, and the full body's instruction text alone
+        // is 106 characters — over the limit BEFORE the link is added. With a
+        // realistic link the whole message is 134 characters, which is two segments,
+        // and a two-segment message on a handset that shows one segment is a link cut
+        // off in the middle.
+        //
+        // So the SMS body is the link and a short instruction, and nothing else. The
+        // expiry is enforced server-side when the link is redeemed, so stating it is
+        // information rather than a mechanism.
+        //
+        // The characters here are chosen to leave room for a short link of about 30
+        // characters inside the 70 character budget. The segment check in the SMS
+        // provider is what actually enforces it — this body is written to fit, and the
+        // check is what says so.
+        bodies.put(RESUME_LINK_SHORT, Map.of(
+                "en", "Continue your verification: {resumeLink}",
+                "bn", "যাচাই চালিয়ে যান: {resumeLink}"));
+        allowed.put(RESUME_LINK_SHORT, Set.of("resumeLink"));
+
+        // THE SAME CREDENTIAL RULE APPLIES, AND FOR THE SAME REASON.
+        //
+        // This template carries the same resume token, so its LOG body omits it in
+        // exactly the way the full one does.
+        logBodies.put(RESUME_LINK_SHORT, Map.of(
+                "en", "Continue your verification.",
+                "bn", "যাচাই চালিয়ে যান।"));
+
+        return new NotificationTemplates(bodies, allowed, logBodies,
+                Set.of(RESUME_LINK, RESUME_LINK_SHORT));
     }
 
     /**

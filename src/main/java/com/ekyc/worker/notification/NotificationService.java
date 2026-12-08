@@ -248,6 +248,21 @@ public class NotificationService {
      * string it was given and never mints one — and never logs it, because the link IS
      * the credential.
      *
+     * <p><strong>AND IT USES THE SHORT TEMPLATE, BECAUSE THE FULL ONE DOES NOT FIT IN
+     * AN SMS.</strong> MASTER.md task 10.4: "the SMS carries the RESUME LINK. Verify
+     * the message length fits a single SMS segment — the resume URL plus the Bangla
+     * text must fit, or the link gets truncated and the customer cannot resume."
+     *
+     * <p>A Bangla body is UCS-2, so its budget is 70 characters for ONE segment, and
+     * the full resume-link body's instruction text alone is 106 characters — over the
+     * limit before any link is added. With a realistic link the full body is 134
+     * characters, which is two segments, and a two-segment message on a handset that
+     * shows one segment is a link cut off mid-token.
+     *
+     * <p>So the SMS carries the short body. The expiry is enforced server-side when the
+     * link is redeemed; the long explanation of it belongs in the email, which has the
+     * room for it.
+     *
      * @param clientId      the tenant
      * @param sessionId     the session
      * @param resumeLink    the link to deliver
@@ -261,8 +276,8 @@ public class NotificationService {
         Instant now = Instant.now(clock);
 
         NotificationRequest request = new NotificationRequest(
-                clientId, sessionId, null, NotificationTemplates.RESUME_LINK, locale,
-                Map.of("resumeLink", resumeLink), correlationId);
+                clientId, sessionId, null, NotificationTemplates.RESUME_LINK_SHORT,
+                locale, Map.of("resumeLink", resumeLink), correlationId);
 
         // THE SMS CHANNEL ONLY.
         //
@@ -473,8 +488,15 @@ public class NotificationService {
             // The journey continues. The failure is recorded, with the provider's reason,
             // and the customer is not told — which is the honest outcome, because the
             // message did not go out.
-            String reason = e.getMessage() == null ? "the provider refused the message"
-                    : e.getMessage();
+            //
+            // AND THE REASON CARRIES THE FAILURE KIND, because task 10.4 requires the
+            // failure modes to map to SPECIFIC reason codes. An operator reading
+            // "INVALID_RECIPIENT: the provider refused the address" knows to fix the
+            // address; an operator reading "TRANSIENT: ..." knows to retry. Without the
+            // kind, both lines say "FAILED" and neither says what to do.
+            String reason = e.failure().name() + ": "
+                    + (e.getMessage() == null ? "the provider refused the message"
+                            : e.getMessage());
             return record(request, channel, masked, body, clientId, now,
                     NotificationStatus.FAILED, provider.providerName(), null, reason);
         }

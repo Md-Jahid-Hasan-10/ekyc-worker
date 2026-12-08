@@ -310,6 +310,60 @@
         </dependency>
 
         <!--
+            Amazon SES v2 — the REAL EMAIL PROVIDER (worker task 10.4).
+
+            The SES **v2** API and not the v1 API, for a reason that is about the
+            ERROR TAXONOMY rather than about the send call:
+
+            (1) v2 MODELS THE FAILURES WE NEED TO TELL APART. Task 10.4 requires that
+            "a number that cannot be delivered, an invalid number, a provider outage"
+            each map to a SPECIFIC reason code. In v2 those are distinct Java types —
+            `TooManyRequestsException` (a throttle), `LimitExceededException` (the
+            daily quota), `MessageRejectedException` (the address or the content was
+            refused), `BadRequestException` (the request was malformed). In v1 there is
+            NO modelled throttling exception at all: v1 returns the raw error code
+            "Throttling", which surfaces as a generic `AwsServiceException` whose only
+            distinguishing feature is a STRING. A string is a thing you can typo, and a
+            typo in a string is a throttle recorded as a rejection.
+
+            (2) v2 IS THE API AWS IS INVESTING IN, and it is what a transactional
+            sender should be written against in 2026.
+
+            The SAME VERSION as the rest of the SDK, on purpose. The SDK's minor
+            versions occasionally shift DEFAULT RETRY BEHAVIOUR, and a build where the
+            email provider's SDK version differed from the face-match provider's would
+            have two retry policies and two timeout policies for one deployment.
+        -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>sesv2</artifactId>
+            <version>${awssdk.version}</version>
+            <optional>true</optional>
+            <exclusions>
+                <!--
+                    The SAME EXCLUSIONS AS THE REKOGNITION DEPENDENCY ABOVE, AND FOR
+                    THE SAME REASON. The SDK's protocol layer declares BOTH of its
+                    alternative HTTP transports as runtime dependencies — the Apache
+                    HttpClient adapter and the Netty adapter. Neither is used here; the
+                    transport is `url-connection-client`, declared explicitly.
+
+                    The SDK picks its transport by SERVICE LOADER at runtime, and having
+                    two more on the classpath means the choice depends on classpath
+                    ORDER rather than on configuration. One transport on the classpath is
+                    one transport that runs.
+                -->
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>apache5-client</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>netty-nio-client</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
+        <!--
             The SDK's HTTP transport, declared EXPLICITLY, and the ONLY one on the
             classpath.
 

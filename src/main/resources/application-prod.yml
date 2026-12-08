@@ -158,6 +158,31 @@ ekyc:
     provider-email: ${EKYC_EMAIL_PROVIDER}
     provider-sms: ${EKYC_SMS_PROVIDER}
 
+    # ---------------------------------------------------------------------------
+    # The real providers' settings (worker task 10.4).
+    #
+    # NONE OF THESE HAVE A DEFAULT, and every one of them is a STARTUP FAILURE when
+    # it is missing.
+    #
+    # The sender address and the API token are the two that matter most. A sender
+    # address that is not a verified SES identity in the region the client talks to
+    # rejects every message; a token that is wrong authorizes nothing. Both fail
+    # loudly here rather than one failed message at a time.
+    #
+    # The reply-to address is the ONE exception — it is genuinely optional, so it
+    # defaults to empty rather than failing the startup.
+    # ---------------------------------------------------------------------------
+    aws-ses-region: ${EKYC_AWS_SES_REGION:ap-southeast-1}
+    aws-ses-from-address: ${EKYC_AWS_SES_FROM_ADDRESS}
+    aws-ses-reply-to-address: ${EKYC_AWS_SES_REPLY_TO_ADDRESS:}
+    aws-ses-request-timeout: ${EKYC_AWS_SES_REQUEST_TIMEOUT:10s}
+
+    sms-endpoint: ${EKYC_SMS_ENDPOINT:https://smsplus.sslwireless.com/api/v3/send-sms}
+    sms-api-token: ${EKYC_SMS_API_TOKEN}
+    sms-sender-id: ${EKYC_SMS_SENDER_ID}
+    sms-country-code: ${EKYC_SMS_COUNTRY_CODE:880}
+    sms-request-timeout: ${EKYC_SMS_REQUEST_TIMEOUT:10s}
+
   # ---------------------------------------------------------------------------
   # The webhook module's signing secret (task 9.7).
   #

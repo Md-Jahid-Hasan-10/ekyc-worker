@@ -601,6 +601,48 @@ ekyc:
     # are loaded from a resource rather than from the compiled-in built-in set.
     templates-resource: ${EKYC_NOTIFICATION_TEMPLATES_RESOURCE:notification/templates.yml}
 
+    # ---------------------------------------------------------------------------
+    # The REAL EMAIL PROVIDER — Amazon SES (worker task 10.4).
+    #
+    # These are only read when `provider-email` is `aws-ses`, but they are declared
+    # here rather than in the provider class because a sender identity and a
+    # credential are deployment facts, not code.
+    #
+    # THE SENDER ADDRESS HAS NO DEFAULT, and that is deliberate. There is no sensible
+    # sender to ship, and a deployment that turns on SES without setting one must fail
+    # at startup rather than start and then reject every message because the sender
+    # is not verified.
+    #
+    # THE VERIFICATION IS REGION-SCOPED: SES verifies an email identity SEPARATELY in
+    # each region, so a sender verified in `ap-southeast-1` is NOT verified in
+    # `ap-south-1`. Changing the region without re-verifying the sender produces a
+    # rejection that reads like a bad recipient address.
+    # ---------------------------------------------------------------------------
+    aws-ses-region: ${EKYC_AWS_SES_REGION:ap-southeast-1}
+    aws-ses-from-address: ${EKYC_AWS_SES_FROM_ADDRESS:}
+    aws-ses-reply-to-address: ${EKYC_AWS_SES_REPLY_TO_ADDRESS:}
+    aws-ses-request-timeout: ${EKYC_AWS_SES_REQUEST_TIMEOUT:10s}
+
+    # ---------------------------------------------------------------------------
+    # The REAL SMS PROVIDER — SSL Wireless, API v3 (worker task 10.4).
+    #
+    # THE GATEWAY CONTRACT IS BUSINESS-OWNED AND MAY BE LATE (MASTER.md open item #5).
+    # Until it lands, `provider-sms` stays `mock-notification` and the platform runs
+    # with the OTP as the only resume path — a real limitation on a shared handset,
+    # and one the pilot bank has to be TOLD rather than left to discover.
+    #
+    # THE API TOKEN AND THE SENDER ID HAVE NO DEFAULTS. The token is a credential and
+    # never lives in the repository. The sender ID is registered in Bangladesh with
+    # the aggregator and the operators against the bank's legal entity name, and
+    # unregistered sender IDs are blocked on the Grameenphone, Robi and Teletalk
+    # networks.
+    # ---------------------------------------------------------------------------
+    sms-endpoint: ${EKYC_SMS_ENDPOINT:https://smsplus.sslwireless.com/api/v3/send-sms}
+    sms-api-token: ${EKYC_SMS_API_TOKEN:}
+    sms-sender-id: ${EKYC_SMS_SENDER_ID:}
+    sms-country-code: ${EKYC_SMS_COUNTRY_CODE:880}
+    sms-request-timeout: ${EKYC_SMS_REQUEST_TIMEOUT:10s}
+
   # ---------------------------------------------------------------------------
   # The webhook module (worker task 9.7).
   #
