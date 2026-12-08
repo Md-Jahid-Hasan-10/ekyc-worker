@@ -7,6 +7,7 @@ import java.util.EnumMap;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -85,10 +86,34 @@ public class NotificationConfig {
     /**
      * Creates the configuration.
      *
+     * <p><strong>THIS CONSTRUCTOR IS THE ONE SPRING USES, AND THAT IS WHY IT IS
+     * ANNOTATED.</strong> Because this class has TWO constructors, Spring cannot pick
+     * one on its own — it needs a single "default" constructor, and with two it falls
+     * back to the no-argument one, which does not exist. The failure this produces is
+     * not a compile error and not a failed assertion: it is
+     *
+     * <pre>
+     *     No default constructor found
+     *     java.lang.NoSuchMethodException:
+     *         com.ekyc.worker.notification.NotificationConfig$$SpringCGLIB$$0.&lt;init&gt;()
+     * </pre>
+     *
+     * <p>and it fires when the SPRING CONTEXT LOADS, which is the moment the whole
+     * worker starts. So the symptom is that the application cannot boot at all — not
+     * that one provider is misconfigured.
+     *
+     * <p><strong>WHY THE UNIT TESTS DID NOT CATCH IT.</strong> Because the guard tests
+     * construct this class DIRECTLY with {@code new}, and a directly constructed
+     * object never goes through the CGLIB proxying that needs the constructor
+     * resolved. The defect lives in the wiring, and the wiring is only exercised by a
+     * test that starts the context. {@code JsonLoggingIT} is such a test, and it is
+     * why the integration profile — not the unit suite — is where this was found.
+     *
      * @param properties  the notification module's properties
      * @param environment the active environment
      * @param objectMapper the JSON mapper the SMS provider uses
      */
+    @Autowired
     public NotificationConfig(NotificationProperties properties,
                               Environment environment,
                               ObjectMapper objectMapper) {
