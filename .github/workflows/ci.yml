@@ -257,11 +257,39 @@ jobs:
         run: |
           echo "REGISTRY_PATH=${GITHUB_REPOSITORY,,}/$IMAGE_NAME" >> "$GITHUB_ENV"
 
+      # THE IMAGE IS ALREADY BUILT AND ALREADY LOADED. It is tagged and pushed; it is
+      # NOT built again.
+      #
+      # This step used to be a `docker/build-push-action` with `context: ekyc-worker`,
+      # and it failed on every run:
+      #
+      #     ERROR: failed to build: unable to prepare context: path "ekyc-worker" not found
+      #     ##[error]buildx failed with: ERROR: failed to build: unable to prepare context
+      #
+      # THE REASON IS THAT THIS JOB HAS NO SOURCE. It downloads the image artefact the
+      # `image` job built, `docker load`s it, and then hands it to the registry. There is
+      # no checkout of the worker repository in this job at all — so the directory the
+      # action was told to use as its build context was never created. The action builds
+      # an image even when it is only asked to push one, and it needs a context to do it.
+      #
+      # The fix is to stop asking the action to build. The image is in the daemon; it
+      # needs a TAG and a PUSH, and `docker tag` + `docker push` do exactly that and
+      # nothing else. Rebuilding from source here would also be WRONG in substance, not
+      # just in mechanics: the whole point of passing the artefact between jobs is that
+      # the image pushed is the image that was tested, and a rebuild could produce a
+      # different one.
+      #
+      # The same image is pushed under two tags: the exact commit SHA, and `latest` for
+      # the main branch. The SHA tag is the one that matters — `latest` is a moving
+      # target, and a deployment that names `latest` cannot be tied to a commit.
       - name: Tag and push
-        uses: docker/build-push-action@v6
-        with:
-          context: ekyc-worker
-          push: true
-          tags: |
+        shell: bash
+        run: |
+          docker tag \
+            ${{ env.IMAGE_NAME }}:${{ github.sha }} \
             ghcr.io/${{ env.REGISTRY_PATH }}:${{ github.sha }}
+          docker tag \
+            ${{ env.IMAGE_NAME }}:${{ github.sha }} \
             ghcr.io/${{ env.REGISTRY_PATH }}:latest
+          docker push ghcr.io/${{ env.REGISTRY_PATH }}:${{ github.sha }}
+          docker push ghcr.io/${{ env.REGISTRY_PATH }}:latest
