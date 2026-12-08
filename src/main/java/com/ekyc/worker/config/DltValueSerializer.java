@@ -51,9 +51,41 @@ public class DltValueSerializer implements Serializer<Object> {
      *
      * <p>The JSON serializer is created here rather than injected, because the Kafka client
      * instantiates serializers by class name and so needs a no-argument constructor.
+     *
+     * <p><strong>It is constructed WITHOUT calling a setter, and that is load-bearing.</strong>
+     * The obvious spelling of this constructor is
+     *
+     * <pre>{@code new JsonSerializer<Object>().noTypeInfo()}</pre>
+     *
+     * and it is WRONG. {@code noTypeInfo()} calls {@code setAddTypeInfo(false)}, and that
+     * setter also sets the serializer's private {@code setterCalled} flag to {@code true}.
+     * Spring Kafka's {@code JsonSerializer.configure()} then asserts:
+     *
+     * <pre>{@code JsonSerializer must be configured with property setters, or via configuration properties; not both}</pre>
+     *
+     * The assertion fires when {@code setterCalled} is true AND the configuration map
+     * contains the key {@code spring.json.add.type.headers} or
+     * {@code spring.json.type.mapping}. It tests the key's <em>presence</em> with
+     * {@code Map.containsKey}, not its value — so the worker's
+     * {@code spring.json.add.type.headers: false} trips it exactly as a {@code true}
+     * would.
+     *
+     * <p>The consequence was that EVERY dead-letter publication failed: the exception is
+     * raised while the producer is being constructed, so it took down the whole DLT path
+     * and not just the malformed messages. A dead-letter topic is the platform's last
+     * line of defence — every message that reaches it has already failed its retries — so
+     * a DLT that cannot be written to means those messages are lost, and the staff
+     * procedure's instruction to read and replay a dead-lettered payload would be
+     * instructing an operator to do something that cannot be done.
+     *
+     * <p>Constructing the serializer plainly leaves {@code setterCalled} false, so
+     * {@code configure()} may legally apply the configuration properties — and
+     * {@code configure()} is what honours {@code spring.json.add.type.headers: false},
+     * which is exactly what the worker wants: no type headers, and no class names coupled
+     * into the wire format.
      */
     public DltValueSerializer() {
-        this.jsonSerializer = new JsonSerializer<Object>().noTypeInfo();
+        this.jsonSerializer = new JsonSerializer<Object>();
     }
 
     @Override

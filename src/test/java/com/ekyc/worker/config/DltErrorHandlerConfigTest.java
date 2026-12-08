@@ -123,4 +123,78 @@ class DltErrorHandlerConfigTest {
                 .contains("\"eventId\":\"abc\"")
                 .contains("\"eventType\":\"DOCUMENT_UPLOADED\"");
     }
+
+    // -------------------------------------------------------------------------
+    //  The configure() path — the one the tests above do NOT take.
+    //
+    //  Every test above calls serialize() on a serializer that was never configured.
+    //  That is the blind spot this test closes, and it is worth saying why it was
+    //  a blind spot: the assertion that breaks the dead-letter path lives INSIDE
+    //  configure(), so a serializer that is never configured can never trip it.
+    //
+    //  The three tests above therefore passed while every dead-letter publication
+    //  failed in production.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("the DLT serializer survives configure() with the worker's own JSON settings")
+    void theDltSerializerSurvivesConfigureWithTheWorkersOwnJsonSettings() {
+        var serializer = new DltValueSerializer();
+
+        // EXACTLY what the worker's application.yml:80 sets, as the Kafka client would
+        // hand it over. The VALUE is false — the serializer must not write type headers.
+        //
+        // The KEY'S PRESENCE is what matters, and that is the whole defect: Spring
+        // Kafka's JsonSerializer.configure() asserts when the serializer was configured
+        // through a setter AND the config map carries spring.json.add.type.headers or
+        // spring.json.type.mapping. It calls Map.containsKey, not Map.get, so a key
+        // whose value is `false` trips the assertion exactly as a key whose value is
+        // `true` would.
+        //
+        // The assertion message is:
+        //   "JsonSerializer must be configured with property setters, or via
+        //    configuration properties; not both"
+        Map<String, Object> configs = Map.of("spring.json.add.type.headers", false);
+
+        // This must not throw. Before the fix it threw IllegalStateException, and that
+        // exception is raised while the producer is being constructed — so EVERY
+        // dead-letter publication failed, not just the malformed ones.
+        org.assertj.core.api.Assertions.assertThatCode(() -> serializer.configure(configs, false))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("the DLT serializer still writes raw bytes after configure()")
+    void theDltSerializerStillWritesRawBytesAfterConfigure() {
+        var serializer = new DltValueSerializer();
+        serializer.configure(Map.of("spring.json.add.type.headers", false), false);
+
+        byte[] raw = "{this is not json at all".getBytes(StandardCharsets.UTF_8);
+
+        // A serializer that can be configured but cannot serialize is no better than
+        // one that cannot be configured: the dead letter would still be lost.
+        assertThat(serializer.serialize("some.topic", raw)).isEqualTo(raw);
+    }
+
+    @Test
+    @DisplayName("the DLT serializer writes an envelope as JSON after configure()")
+    void theDltSerializerWritesAnEnvelopeAsJsonAfterConfigure() {
+        var serializer = new DltValueSerializer();
+        serializer.configure(Map.of("spring.json.add.type.headers", false), false);
+
+        var envelope = new java.util.LinkedHashMap<String, Object>();
+        envelope.put("eventId", "abc");
+        envelope.put("eventType", "DOCUMENT_UPLOADED");
+
+        byte[] written = serializer.serialize("some.topic", envelope);
+
+        // And the type headers must NOT be written — that is what the worker's
+        // spring.json.add.type.headers: false is for. The fix must make configure()
+        // legal WITHOUT turning the type headers back on.
+        assertThat(new String(written, StandardCharsets.UTF_8))
+                .contains("\"eventId\":\"abc\"")
+                .contains("\"eventType\":\"DOCUMENT_UPLOADED\"");
+        assertThat(new String(written, StandardCharsets.UTF_8))
+                .doesNotContain("java.util.LinkedHashMap");
+    }
 }

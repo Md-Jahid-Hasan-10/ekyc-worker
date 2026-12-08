@@ -59,12 +59,55 @@ public class EventPublisherConfig {
      * different version of the contracts jar would fail to deserialise a message whose JSON is
      * perfectly valid.
      *
-     * <p>{@code noTypeInfo()} returns a serializer that omits the type headers; it is the
-     * supported way to turn them off on this class.
+     * <p><strong>It is constructed WITHOUT calling a setter, and that is load-bearing.</strong>
+     * The obvious spelling of this bean is
+     *
+     * <pre>{@code new JsonSerializer<Object>().noTypeInfo()}</pre>
+     *
+     * and it is WRONG, for the same reason {@link DltValueSerializer} was wrong.
+     * {@code noTypeInfo()} calls {@code setAddTypeInfo(false)}, and that setter also sets the
+     * serializer's private {@code setterCalled} flag to {@code true}. Spring Kafka's
+     * {@code JsonSerializer.configure()} then asserts:
+     *
+     * <pre>{@code JsonSerializer must be configured with property setters, or via configuration properties; not both}</pre>
+     *
+     * The assertion fires when {@code setterCalled} is true AND the configuration map contains
+     * the key {@code spring.json.add.type.headers} or {@code spring.json.type.mapping}. It
+     * tests the key's <em>presence</em> with {@code Map.containsKey}, not its value — so the
+     * worker's {@code spring.json.add.type.headers: false} trips it exactly as a {@code true}
+     * would.
+     *
+     * <p>The producer's configuration map is {@code kafkaProperties.buildProducerProperties()},
+     * and {@code kafka.properties.spring.json.add.type.headers} is under the shared
+     * {@code kafka.properties} block, so the key IS in that map. The exception is raised by
+     * {@code createProducer()}, which {@code KafkaTemplate} calls on the first send — so this
+     * fails at the moment the worker publishes, not at startup, and nothing about the
+     * application's health or readiness would report it.
+     *
+     * <p><strong>The fix keeps the behaviour and removes the trap.</strong> Constructed
+     * plainly, the serializer's {@code setterCalled} stays false, so {@code configure()} may
+     * legally apply the configuration properties — and {@code configure()} is exactly what
+     * honours {@code spring.json.add.type.headers: false}. Measured, on this build:
+     *
+     * <pre>
+     * plain + configure(spring.json.add.type.headers=false) -> isAddTypeInfo() = false
+     * plain + configure(empty)                              -> isAddTypeInfo() = true
+     * noTypeInfo() + configure(spring.json.add.type.headers=false) -> IllegalStateException
+     * </pre>
+     *
+     * So the YAML setting does the work it was always meant to do, and the wire format is
+     * unchanged: still no type headers, still no class names coupled into the payload.
+     *
+     * <p><strong>Why the integration test did not catch it.</strong>
+     * {@code OutboxPublisherIT} builds its own factory with a config map of
+     * {@code bootstrap.servers}, {@code acks}, {@code retries} and {@code enable.idempotence}
+     * — and NOT {@code spring.json.add.type.headers}. The key's absence is the only reason the
+     * assertion did not fire there. The test proved the publishing path works; it could not
+     * prove it works with the configuration the worker actually runs with.
      */
     @Bean
     public JsonSerializer<Object> eventEnvelopeJsonSerializer() {
-        return new JsonSerializer<Object>().noTypeInfo();
+        return new JsonSerializer<Object>();
     }
 
     /**

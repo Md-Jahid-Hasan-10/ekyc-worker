@@ -143,8 +143,93 @@ class EventPublisherConfigTest {
     @DisplayName("the JSON serializer adds no type headers")
     void serializerAddsNoTypeHeaders() {
         var serializer = new EventPublisherConfig().eventEnvelopeJsonSerializer();
+        // The worker's own configuration, applied the way the Kafka client applies
+        // it. `spring.json.add.type.headers: false` is what turns the type headers
+        // OFF — so the serializer must be CONFIGURED before it is asked whether it
+        // adds them.
+        //
+        // This test used to assert the flag on an UNCONFIGURED serializer, which
+        // was only false because the bean called `.noTypeInfo()` at construction.
+        // That call is exactly what broke the publisher: it sets the serializer's
+        // `setterCalled` flag, and Spring Kafka's configure() then refuses to
+        // apply the configuration properties at all.
+        //
+        // So the assertion is now on the CONFIGURED serializer — which is the
+        // thing the platform actually depends on: the payload carries no Java
+        // class names.
+        serializer.configure(Map.of("spring.json.add.type.headers", false), false);
 
         assertThat(serializer.isAddTypeInfo()).isFalse();
+    }
+
+    // -------------------------------------------------------------------------
+    //  The configure() path — the one the publishing IT does NOT take.
+    //
+    //  `OutboxPublisherIT` builds its own factory with a config map of
+    //  bootstrap.servers, acks, retries and enable.idempotence — and NOT
+    //  spring.json.add.type.headers. The key's ABSENCE is the only reason the
+    //  assertion did not fire there, so the IT proved the publishing path works
+    //  but could not prove it works with the configuration the worker runs with.
+    //
+    //  This test closes that gap: it hands the serializer the worker's OWN
+    //  configuration, the one buildProducerProperties() actually produces.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("the event serializer survives configure() with the worker's own JSON settings")
+    void theEventSerializerSurvivesConfigureWithTheWorkersOwnJsonSettings() {
+        var serializer = new EventPublisherConfig().eventEnvelopeJsonSerializer();
+
+        // EXACTLY what the worker's application.yml sets, as the Kafka client would
+        // hand it over. The VALUE is false — the serializer must not write type
+        // headers.
+        //
+        // The KEY'S PRESENCE is what matters: Spring Kafka's JsonSerializer.configure()
+        // asserts when the serializer was configured through a setter AND the config
+        // map carries spring.json.add.type.headers or spring.json.type.mapping. It
+        // calls Map.containsKey, not Map.get, so a key whose value is `false` trips
+        // the assertion exactly as a key whose value is `true` would.
+        Map<String, Object> configs = Map.of("spring.json.add.type.headers", false);
+
+        // This must not throw. Before the fix it threw IllegalStateException, and
+        // that exception is raised by createProducer() — which KafkaTemplate calls
+        // on the FIRST SEND. So it failed when the worker published, not at
+        // startup, and nothing about the application's health or readiness
+        // reported it.
+        org.assertj.core.api.Assertions.assertThatCode(() -> serializer.configure(configs, false))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("the event serializer still adds no type headers after configure()")
+    void theEventSerializerStillAddsNoTypeHeadersAfterConfigure() {
+        var serializer = new EventPublisherConfig().eventEnvelopeJsonSerializer();
+        serializer.configure(Map.of("spring.json.add.type.headers", false), false);
+
+        // The wire format must be UNCHANGED. Before the fix, `.noTypeInfo()` set
+        // this flag at construction; now the YAML setting sets it at configure()
+        // time. The outcome the platform depends on — no Java class names coupled
+        // into the payload — must be identical.
+        assertThat(serializer.isAddTypeInfo()).isFalse();
+    }
+
+    @Test
+    @DisplayName("the event producer factory can create a producer with the worker's own config")
+    void theEventProducerFactoryCanCreateAProducerWithTheWorkersOwnConfig() {
+        var properties = new org.springframework.boot.autoconfigure.kafka.KafkaProperties();
+        properties.getProducer().setBootstrapServers(java.util.List.of("localhost:9092"));
+        // kafka.properties.spring.json.add.type.headers — the shared block, which
+        // buildProducerProperties() copies into the producer's config map.
+        properties.getProperties().put("spring.json.add.type.headers", "false");
+
+        var factory = new EventPublisherConfig()
+                .eventProducerFactory(properties, new EventPublisherConfig().eventEnvelopeJsonSerializer());
+
+        // This is the call that failed in production: DefaultKafkaProducerFactory's
+        // three-argument constructor sets configureSerializers = true, so creating
+        // the producer configures the serializer with the map above.
+        org.assertj.core.api.Assertions.assertThatCode(() -> factory.createProducer())
+                .doesNotThrowAnyException();
     }
 
     private String headerValue(ProducerRecord<String, Object> record, String name) {
