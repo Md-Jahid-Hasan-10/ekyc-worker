@@ -269,7 +269,20 @@ public class AuditService implements AuditEventWriter {
     }
 
     /**
-     * Verifies a tenant's chain over a sequence range.
+     * Verifies a tenant's chain over a sequence range, and records the result in the
+     * gauge.
+     *
+     * <p><strong>WHY THIS RECORDS THE GAUGE AND {@link #verifyQuietly} DOES NOT.</strong>
+     * There are two callers with two different answers to give. A caller that verifies
+     * ONE tenant and owns the verdict — the gauge is that verdict, and the value is the
+     * answer — uses this method. A caller that verifies MANY tenants and must reduce
+     * them to one platform-wide answer uses {@link #verifyQuietly}, because a per-tenant
+     * write would let the LAST tenant decide the platform's verdict: tenant A broken
+     * and tenant B healthy would leave the gauge reading 1, and the alert would not
+     * fire.
+     *
+     * <p>See {@link com.ekyc.worker.audit.AuditChainVerificationJob} for the multi-tenant
+     * caller.
      *
      * <p><strong>This recomputes every hash from the row's own columns.</strong> It does
      * not compare the stored hash against a hash it computed from the same in-memory
@@ -303,13 +316,37 @@ public class AuditService implements AuditEventWriter {
      * @return the verification result — valid, or the reason it is not
      */
     public VerificationResult verify(UUID clientId, long fromSequence, long toSequence) {
-        VerificationResult result = verifyChain(clientId, fromSequence, toSequence);
+        VerificationResult result = verifyQuietly(clientId, fromSequence, toSequence);
 
         if (metrics != null) {
             metrics.setAuditChainVerified(result.valid());
         }
 
         return result;
+    }
+
+    /**
+     * Verifies a tenant's chain over a sequence range, WITHOUT recording the result.
+     *
+     * <p>The same verification {@link #verify} performs. The difference is only whether
+     * the gauge is written — and that difference is the whole point of the method, so it
+     * is in the name rather than left to the caller to remember.
+     *
+     * <p><strong>WHY A MULTI-TENANT CALLER MUST USE THIS.</strong> The gauge is one
+     * platform-wide number. A caller that verified every tenant and wrote the gauge per
+     * tenant would leave the LAST tenant's verdict standing: with tenant A broken and
+     * tenant B healthy, the gauge would read 1 and the alert would not fire — a broken
+     * audit trail reported as intact. The reduction from many verdicts to one is the
+     * caller's job, and it can only be done correctly if the per-tenant writes do not
+     * happen underneath it.
+     *
+     * @param clientId     the tenant whose chain to verify
+     * @param fromSequence the first sequence number to check, inclusive
+     * @param toSequence   the last sequence number to check, inclusive
+     * @return the verification result — valid, or the reason it is not
+     */
+    public VerificationResult verifyQuietly(UUID clientId, long fromSequence, long toSequence) {
+        return verifyChain(clientId, fromSequence, toSequence);
     }
 
     /**
