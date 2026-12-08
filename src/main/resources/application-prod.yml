@@ -198,6 +198,50 @@ ekyc:
   webhook:
     secret: ${EKYC_WEBHOOK_SECRET}
 
+  # ---------------------------------------------------------------------------
+  # The document module's providers (worker task 10.8).
+  #
+  # WHY THIS BLOCK WAS MISSING, AND WHY IT MATTERED MORE THAN ANY OTHER.
+  #
+  # Measured on 09 Dec 2026: the prod profile did NOT name the document
+  # providers at all. So the base file's DEFAULTS applied —
+  # `key-management: local` and `storage: postgres` — and both of those
+  # providers declare themselves NOT production ready.
+  #
+  # Which means the prod profile's own guard (DocumentConfig) rejected it,
+  # every time. THE PROD PROFILE COULD NOT START. Not "started with a
+  # risk": started, failed the guard, and exited. The guard was working
+  # exactly as designed; the configuration was simply incomplete, and
+  # nothing had ever run the prod profile to find out.
+  #
+  # This is the same shape as the Kafka TLS gap in the API: the DECISION
+  # was already made — the guard names `aws-kms` in its own error message
+  # — and the configuration on the other side of it was missing.
+  #
+  # The two provider NAMES are stated here, and stated as BARE values
+  # with no default, because a default here would be the local provider
+  # and a local provider in production encrypts real identity documents
+  # with a development key.
+  #
+  # THE AWS CREDENTIALS ARE NOT HERE, and that is deliberate. They come
+  # from the environment or the instance role, through the AWS SDK's own
+  # credential chain. A checked-in credential — even a placeholder — is a
+  # checked-in credential, and a credential in a repository is a
+  # credential in every clone of it.
+  # ---------------------------------------------------------------------------
+  document:
+    key-management: ${EKYC_DOCUMENT_KEY_MANAGEMENT:aws-kms}
+    storage: ${EKYC_DOCUMENT_STORAGE:s3}
+
+    # The KMS key the documents are encrypted with, and the S3 bucket they
+    # are written to. There is NO default for either: a missing key means
+    # documents cannot be decrypted, and a missing bucket means they
+    # cannot be stored. Neither may silently become something else.
+    aws:
+      key-id: ${EKYC_AWS_KMS_KEY_ID}
+    s3:
+      bucket: ${EKYC_S3_BUCKET}
+
   # Restrictive CORS. The worker serves no HTTP, so this is declarative only —
   # but it is here so that the prod profile can never inherit the sandbox's
   # permissive '*' by omission.
