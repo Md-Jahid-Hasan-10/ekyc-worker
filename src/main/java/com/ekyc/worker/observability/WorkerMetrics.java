@@ -102,8 +102,22 @@ public class WorkerMetrics {
      * NOW" and a counter cannot answer it. A broken chain is the worst state this
      * platform can be in: the trail is supposed to be tamper-evident, and a broken chain
      * means either tampering or a bug, and both need a human.
+     *
+     * <p><strong>IT STARTS AT 0, AND THAT IS THE POINT.</strong> Before the first
+     * verification runs, the chain has NOT been verified, and the gauge must say so.
+     *
+     * <p>This used to start at 1 — "verified" — and that was a real defect, not a
+     * default. The alert rule reads {@code ekyc:audit_chain_verified == 0}, so a gauge
+     * that started at 1 could only ever fire if something actively wrote a 0 to it, and
+     * nothing did: the verification code had no caller. A guard that can never fire is
+     * not a guard, and this one guarded the platform's single most important compliance
+     * claim — that the audit trail is intact.
+     *
+     * <p>Starting at 0 means the alert fires until the first verification succeeds,
+     * which is the honest state: the chain is unproven. The job that verifies it
+     * ({@link com.ekyc.worker.audit.AuditChainVerificationJob}) is what turns it to 1.
      */
-    private final AtomicLong auditChainVerified = new AtomicLong(1);
+    private final AtomicLong auditChainVerified = new AtomicLong();
 
     /**
      * The number of messages a consumer retried, per topic.

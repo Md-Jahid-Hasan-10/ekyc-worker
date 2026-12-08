@@ -84,8 +84,10 @@ class WorkerMetricsTest {
                 .as("the audit chain gauge must be registered up front")
                 .isNotNull();
         assertThat(registry.get("ekyc.audit.chain.verified").gauge().value())
-                .as("a chain that has not been verified yet must read as verified, not as broken")
-                .isEqualTo(1.0);
+                .as("a chain that has NOT been verified yet must read as NOT verified — the "
+                        + "gauge starts at 0, so the alert can fire before the first "
+                        + "verification proves anything")
+                .isZero();
     }
 
     @Test

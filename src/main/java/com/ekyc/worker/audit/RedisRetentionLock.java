@@ -53,13 +53,43 @@ public class RedisRetentionLock {
      */
     public static final String LOCK_KEY = "ekyc:lock:audit-retention";
 
+    /**
+     * The lock's key for the AUDIT CHAIN VERIFICATION job.
+     *
+     * <p>A DIFFERENT key from {@link #LOCK_KEY}, and it has to be: the two jobs guard
+     * different things, and a shared key would mean one job's pass blocks the other's.
+     * That is not a performance question — it is a correctness one. If the retention
+     * pass held the key, the verification pass would skip, and the compliance control
+     * would silently stop running for as long as the retention pass took.
+     */
+    public static final String VERIFICATION_LOCK_KEY = "ekyc:lock:audit-chain-verification";
+
     private final StringRedisTemplate redis;
     private final Duration lease;
+    private final String key;
     private final String token = UUID.randomUUID().toString();
 
+    /**
+     * Creates the lock on the RETENTION key.
+     *
+     * @param redis the Redis template
+     * @param lease how long the lock is held before it expires
+     */
     public RedisRetentionLock(StringRedisTemplate redis, Duration lease) {
+        this(redis, lease, LOCK_KEY);
+    }
+
+    /**
+     * Creates the lock on a given key.
+     *
+     * @param redis the Redis template
+     * @param lease how long the lock is held before it expires
+     * @param key   the Redis key the lock is taken on
+     */
+    public RedisRetentionLock(StringRedisTemplate redis, Duration lease, String key) {
         this.redis = redis;
         this.lease = lease;
+        this.key = key;
     }
 
     /**
@@ -68,12 +98,12 @@ public class RedisRetentionLock {
      * @return true if the lock was taken, false if another instance holds it
      */
     public boolean tryAcquire() {
-        Boolean acquired = redis.opsForValue().setIfAbsent(LOCK_KEY, token, lease);
+        Boolean acquired = redis.opsForValue().setIfAbsent(key, token, lease);
         if (Boolean.TRUE.equals(acquired)) {
-            log.debug("audit retention: acquired the lock");
+            log.debug("audit retention: acquired the lock on {}", key);
             return true;
         }
-        log.info("audit retention: another instance holds the lock; skipping this run");
+        log.info("audit retention: another instance holds the lock on {}; skipping this run", key);
         return false;
     }
 
@@ -100,7 +130,7 @@ public class RedisRetentionLock {
         // lock it no longer owns.
         Long renewed = redis.execute(
                 RENEW_SCRIPT,
-                java.util.List.of(LOCK_KEY),
+                java.util.List.of(key),
                 token,
                 String.valueOf(lease.toMillis()));
 
@@ -108,8 +138,8 @@ public class RedisRetentionLock {
             return true;
         }
 
-        log.warn("audit retention: the lock could not be renewed — it was lost or Redis "
-                + "is unreachable. The job will stop rather than run without the lock.");
+        log.warn("audit retention: the lock on {} could not be renewed — it was lost or "
+                + "Redis is unreachable. The job will stop rather than run without the lock.", key);
         return false;
     }
 
@@ -120,8 +150,8 @@ public class RedisRetentionLock {
      * conditional: a blind delete would remove another instance's lock.
      */
     public void release() {
-        redis.execute(RELEASE_SCRIPT, java.util.List.of(LOCK_KEY), token);
-        log.debug("audit retention: released the lock");
+        redis.execute(RELEASE_SCRIPT, java.util.List.of(key), token);
+        log.debug("audit retention: released the lock on {}", key);
     }
 
     /**

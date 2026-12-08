@@ -365,6 +365,25 @@ ekyc:
   audit:
     retention-interval-ms: ${EKYC_AUDIT_RETENTION_INTERVAL_MS:3600000}
 
+    # ---------------------------------------------------------------------------
+    # The audit CHAIN VERIFICATION job's schedule.
+    #
+    # How often the worker walks every tenant's audit hash chain and proves it is
+    # intact. Five minutes: the chain is the platform's record of what it did, and a
+    # broken chain is the worst state this platform can be in — so it is worth
+    # knowing about within minutes. The cost is a read of the whole trail, so the
+    # interval is a compromise between how quickly a break is seen and how often the
+    # trail is read.
+    #
+    # A floor, not a fixed rate: the next pass starts five minutes after the previous
+    # one FINISHES, so a pass that takes longer than its interval cannot overlap
+    # itself.
+    #
+    # Only ONE worker instance runs a pass at a time — the job takes a Redis lock on
+    # its OWN key, not the retention job's, so the two jobs never block each other.
+    # ---------------------------------------------------------------------------
+    verification-interval-ms: ${EKYC_AUDIT_VERIFICATION_INTERVAL_MS:300000}
+
   # ---------------------------------------------------------------------------
   # The document module (tasks 8.7 and 8.8).
   #
