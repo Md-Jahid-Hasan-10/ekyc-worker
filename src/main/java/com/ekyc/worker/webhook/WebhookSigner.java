@@ -32,6 +32,23 @@ import javax.crypto.spec.SecretKeySpec;
  * value, and a byte-by-byte comparison that returns early leaks, through timing, how many
  * leading bytes were correct. {@link MessageDigest#isEqual} compares in time independent of
  * where the first difference is.
+ *
+ * <p><strong>WHY THERE ARE TWO WAYS TO SIGN, AND WHICH ONE IS CORRECT.</strong> The
+ * bank verifies a delivery with the secret it was handed when it created the endpoint, so
+ * the CORRECT signature is the one computed over THAT endpoint's secret — which is what
+ * {@link #signWith(byte[], String, Instant)} does, and it is what the dispatcher uses.
+ *
+ * <p>The single-secret {@link #sign(byte[], Instant)} is the FALLBACK, and it exists only so
+ * that a deployment with no endpoint configuration reachable still produces a
+ * well-formed delivery rather than an exception. It is the shape the module had before
+ * F-5, and it was wrong: signing every tenant's delivery with one platform-wide secret
+ * means every bank that verifies with its own per-endpoint secret rejects every delivery,
+ * while the platform's own log says "delivered".
+ *
+ * <p><strong>AND WHY THE FALLBACK IS NOT THE DEFAULT ANYWAY.</strong> A signer that quietly
+ * falls back to a shared secret would hide the very gap the fallback exists for. So the
+ * fallback is a NAMED method, the dispatcher calls the per-endpoint one, and a missing
+ * endpoint secret is an error the caller must handle — never a silent downgrade.
  */
 public final class WebhookSigner {
 
@@ -102,7 +119,43 @@ public final class WebhookSigner {
     }
 
     /**
-     * Signs a body, at a given moment.
+     * Signs a body with an ENDPOINT'S OWN SECRET, at a given moment.
+     *
+     * <p><strong>THIS IS THE SIGNATURE THE BANK CAN VERIFY.</strong> The bank was handed
+     * this endpoint's secret when it created the endpoint, and it verifies with exactly
+     * that. So the secret used here must be the one that belongs to the endpoint being
+     * called — not a platform-wide one, and not a shared one.
+     *
+     * <p>The secret is taken as a parameter rather than read from a field precisely so
+     * that the call site has to say WHICH endpoint it is signing for. A signer that
+     * carried the secret in a field could only ever sign as one identity, and the compiler
+     * would not have noticed.
+     *
+     * @param rawBody the exact bytes that will be sent
+     * @param secret  the endpoint's signing secret
+     * @param now     the moment the delivery is made
+     * @return the signature and the timestamp header value
+     * @throws IllegalArgumentException if the secret is null or blank — signing with an
+     *         empty secret would produce a delivery the bank rejects with a signature
+     *         error, and the failure would look like a bank-side bug
+     */
+    public Signature signWith(byte[] rawBody, String secret, Instant now) {
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalArgumentException(
+                    "the endpoint's signing secret is missing. The platform signs with the "
+                            + "secret the bank holds, so a delivery signed without one is "
+                            + "rejected by every bank that verifies — and the rejection "
+                            + "looks like a bank-side bug rather than this one.");
+        }
+        String timestamp = String.valueOf(now.toEpochMilli());
+        return new Signature(hex(computeSignature(rawBody, secret)), timestamp);
+    }
+
+    /**
+     * Signs a body, at a given moment, with this signer's platform-wide secret.
+     *
+     * <p><strong>THIS IS THE FALLBACK, AND IT IS NOT WHAT THE BANK CAN VERIFY.</strong> See
+     * the class javadoc. The dispatcher does not call it.
      *
      * <p>The returned signature is over the raw bytes, and the returned timestamp is the one
      * that must travel in {@link #TIMESTAMP_HEADER}. They are produced together so that a
@@ -167,9 +220,24 @@ public final class WebhookSigner {
     }
 
     private byte[] computeSignature(byte[] rawBody) {
+        return computeSignature(rawBody, new String(secret, StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Computes the HMAC over the body with a given secret.
+     *
+     * <p><strong>THE SECRET IS A PARAMETER, NOT A FIELD.</strong> The field on this signer
+     * is the platform-wide FALLBACK secret, and routing both paths through one method
+     * would make it possible to sign with the wrong one without noticing.
+     *
+     * @param rawBody the bytes
+     * @param secret  the secret to compute over
+     * @return the raw HMAC bytes
+     */
+    private byte[] computeSignature(byte[] rawBody, String secret) {
         try {
             Mac mac = Mac.getInstance(ALGORITHM);
-            mac.init(new SecretKeySpec(secret, ALGORITHM));
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), ALGORITHM));
             return mac.doFinal(rawBody);
         } catch (NoSuchAlgorithmException | InvalidKeyException e) {
             throw new IllegalStateException(

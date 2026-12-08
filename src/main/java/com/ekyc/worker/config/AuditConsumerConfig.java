@@ -313,6 +313,7 @@ public class AuditConsumerConfig {
      * actually runs.
      */
     @Bean
+    @org.springframework.beans.factory.annotation.Qualifier("auditConsumerFactory")
     public DefaultKafkaConsumerFactory<String, EventEnvelope> auditConsumerFactory(
             KafkaProperties kafkaProperties,
             DltErrorHandlerConfig dltErrorHandlerConfig) {
@@ -362,6 +363,7 @@ public class AuditConsumerConfig {
      */
     @Bean
     public ConcurrentMessageListenerContainer<String, EventEnvelope> auditEventListenerContainer(
+            @org.springframework.beans.factory.annotation.Qualifier("auditConsumerFactory")
             DefaultKafkaConsumerFactory<String, EventEnvelope> consumerFactory,
             AuditEventListener listener,
             CommonErrorHandler errorHandler,

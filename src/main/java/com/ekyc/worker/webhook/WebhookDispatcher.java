@@ -203,7 +203,17 @@ public class WebhookDispatcher {
         // One byte array, used for both. If the signer hashed a re-serialisation of the
         // payload, and the transport sent a different serialisation, the bank would reject
         // every delivery — and the platform's logs would show a successful send.
-        WebhookSigner.Signature signature = signer.sign(payload, now);
+        // THE SIGNATURE IS COMPUTED WITH THE ENDPOINT'S OWN SECRET.
+        //
+        // The bank verifies a delivery with the secret it was handed when it created this
+        // endpoint, so the secret used here has to be that one. Signing with a
+        // platform-wide secret produces a well-formed delivery that every bank that
+        // actually verifies REJECTS — while the platform's own log says "delivered".
+        //
+        // See WebhookSigner's class javadoc for why there are two signing methods and why
+        // this one is the correct one.
+        WebhookSigner.Signature signature =
+                signer.signWith(payload, endpoint.secret(), now);
 
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put(WebhookSigner.SIGNATURE_HEADER, signature.signature());

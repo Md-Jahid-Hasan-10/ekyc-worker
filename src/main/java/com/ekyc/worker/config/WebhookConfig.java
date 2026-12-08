@@ -13,6 +13,8 @@ import com.ekyc.worker.webhook.WebhookRetryScheduleJob;
 import com.ekyc.worker.webhook.WebhookService;
 import com.ekyc.worker.webhook.WebhookSigner;
 import com.ekyc.worker.webhook.WebhookTransport;
+import java.util.HashMap;
+import java.util.Map;
 import javax.sql.DataSource;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -42,6 +44,34 @@ public class WebhookConfig {
      * The profile that must not sign with the development secret.
      */
     public static final String PROD_PROFILE = "prod";
+
+    /**
+     * The topics that carry the events the webhook module delivers.
+     *
+     * <p><strong>TWO TOPICS FOR THREE EVENTS, AND THE REASON IS WORTH READING.</strong> The
+     * webhook module publishes three events of its own, and they arrive on the platform's
+     * topics: a submission on {@code session.submitted}, and BOTH a verdict and a
+     * correction on {@code workflow.verdict_final}. The correction is a distinct EVENT
+     * TYPE ({@code verdict.corrected}) on the verdict TOPIC — which is exactly what PRD
+     * §9.2 rule 7 asks for, because a bank must be able to tell a first verdict from a
+     * correction, and a distinct event type does that without changing the transport.
+     *
+     * <p>So {@code verdict.corrected} is deliberately NOT in this list: it is not a topic,
+     * and subscribing to a topic that does not exist fails the container's startup rather
+     * than quietly delivering nothing.
+     */
+    public static final String[] WEBHOOK_TOPICS = new String[] {
+            "session.submitted",
+            "workflow.verdict_final"
+    };
+
+    /**
+     * The webhook consumer's group id.
+     *
+     * <p>Its own group, distinct from the audit consumer's — the two consume different
+     * topics and must not claim each other's messages.
+     */
+    public static final String CONSUMER_GROUP_ID = "ekyc-webhook-consumer";
 
     /**
      * The WEBHOOK SERVICE's DataSource.
@@ -166,19 +196,42 @@ public class WebhookConfig {
     /**
      * Where the tenant's endpoints come from.
      *
-     * <p>The default reports NO endpoints, and that is the safe direction: "delivered
-     * nothing" is a visible, recoverable fact, while delivering a verdict somewhere is not.
+     * <p><strong>THE API-BACKED ONE, AND THIS IS THE WHOLE SWAP.</strong> The endpoint
+     * configuration lives in the API's {@code client} schema and the worker has no grant on
+     * it — that boundary is the architecture's, and it holds. So the lookup is a port, and
+     * this is the implementation of it: the worker asks the API's internal route, which is
+     * restricted to the platform's own network.
      *
-     * <p><strong>THE OVERRIDE IS A SINGLE BEAN, AND THAT IS THE WHOLE SWAP.</strong> The
-     * endpoint configuration lives in the API's {@code client} schema and the worker has no
-     * grant on it, so the lookup is a port — and when the cross-repo grant lands, the
-     * implementation of this one bean changes and nothing else does.
+     * <p><strong>THE DEV SOURCE IS THE FALLBACK, AND IT IS NOT SILENT.</strong> When no API
+     * base URL is configured the worker falls back to the source that reports NO endpoints,
+     * and says so at startup. "Delivered nothing" is a visible, recoverable fact; delivering
+     * a verdict somewhere is not. The fallback is deliberately useless rather than
+     * approximately right — a source that guessed an endpoint would be far worse than one
+     * that admits it has none.
      */
     @Bean
     @org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean(
             WebhookEndpointSource.class)
-    public WebhookEndpointSource webhookEndpointSource() {
-        return new DefaultWebhookEndpointSource();
+    public WebhookEndpointSource webhookEndpointSource(
+            WebhookProperties properties,
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper) {
+
+        String apiBaseUrl = properties.getApiBaseUrl();
+
+        if (apiBaseUrl == null || apiBaseUrl.isBlank()) {
+            org.slf4j.LoggerFactory.getLogger(WebhookConfig.class).warn(
+                    "No API base URL is configured for the webhook endpoint lookup, so the "
+                            + "worker will deliver NOTHING. The tenant's endpoints live in "
+                            + "the API's client schema and the worker has no grant on it, so "
+                            + "the lookup needs the API's internal route. Set "
+                            + "EKYC_WEBHOOK_API_BASE_URL.");
+            return new DefaultWebhookEndpointSource();
+        }
+
+        return new com.ekyc.worker.webhook.ApiWebhookEndpointSource(
+                apiBaseUrl,
+                java.time.Duration.ofMillis(properties.getTimeoutMillis()),
+                objectMapper);
     }
 
     /**
@@ -264,5 +317,98 @@ public class WebhookConfig {
     @Bean
     public WebhookRetryScheduleJob webhookRetryScheduleJob(WebhookRetryJob webhookRetryJob) {
         return new WebhookRetryScheduleJob(webhookRetryJob);
+    }
+
+    // -------------------------------------------------------------------------
+    //  The consumer — the thing that makes the module a feature
+    // -------------------------------------------------------------------------
+
+    /**
+     * The listener that turns platform events into webhook deliveries.
+     */
+    @Bean
+    public com.ekyc.worker.webhook.WebhookEventListener webhookEventListener(
+            WebhookService webhookService,
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper) {
+        return new com.ekyc.worker.webhook.WebhookEventListener(webhookService, objectMapper);
+    }
+
+    /**
+     * The consumer factory for the webhook consumer.
+     *
+     * <p><strong>IT IS THE AUDIT CONSUMER'S SHAPE, WITH ITS OWN GROUP AND ITS OWN
+     * TOPICS.</strong> The deserialiser properties come from the shared error-handler
+     * configuration, so a payload that is not an envelope reaches the dead-letter topic
+     * instead of sticking the partition — the same behaviour the audit consumer has, and
+     * the same reason.
+     *
+     * <p><strong>AND IT READS FROM THE EARLIEST OFFSET.</strong> A webhook the bank was
+     * never told about is a case the bank did not act on, so a consumer that starts fresh
+     * must catch up rather than skip.
+     */
+    @Bean
+    @org.springframework.beans.factory.annotation.Qualifier("webhookConsumerFactory")
+    public org.springframework.kafka.core.DefaultKafkaConsumerFactory<String,
+            com.ekyc.contracts.envelope.EventEnvelope> webhookConsumerFactory(
+            org.springframework.boot.autoconfigure.kafka.KafkaProperties kafkaProperties,
+            DltErrorHandlerConfig dltErrorHandlerConfig) {
+
+        Map<String, Object> props =
+                new HashMap<>(kafkaProperties.buildConsumerProperties());
+
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.GROUP_ID_CONFIG,
+                CONSUMER_GROUP_ID);
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.AUTO_OFFSET_RESET_CONFIG,
+                "earliest");
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG,
+                org.apache.kafka.common.serialization.StringDeserializer.class);
+        props.put(org.apache.kafka.clients.consumer.ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG,
+                false);
+        props.putAll(dltErrorHandlerConfig.typedConsumerDeserializerProperties(
+                com.ekyc.contracts.envelope.EventEnvelope.class));
+
+        return new org.springframework.kafka.core.DefaultKafkaConsumerFactory<>(props);
+    }
+
+    /**
+     * The container that consumes the topics carrying the webhook events.
+     *
+     * <p><strong>THE ACK MODE IS READ FROM THE SHARED BEAN</strong>, so the container and
+     * the error handler cannot disagree about when an offset may be committed.
+     *
+     * <p><strong>AND THE TOPICS ARE THE PLATFORM'S, NOT THE WEBHOOK MODULE'S.</strong> The
+     * webhook module publishes three events of its own, and they arrive on the topics that
+     * carry them — the module maps each arriving event onto its own vocabulary in
+     * {@code WebhookEventListener}. Subscribing to a topic named after a webhook event
+     * would mean the platform published to a topic only the webhook module listens to,
+     * which is not how the platform's event flow works.
+     */
+    @Bean
+    public org.springframework.kafka.listener.ConcurrentMessageListenerContainer<String,
+            com.ekyc.contracts.envelope.EventEnvelope> webhookEventListenerContainer(
+            @org.springframework.beans.factory.annotation.Qualifier("webhookConsumerFactory")
+            org.springframework.kafka.core.DefaultKafkaConsumerFactory<String,
+                    com.ekyc.contracts.envelope.EventEnvelope> webhookConsumerFactory,
+            com.ekyc.worker.webhook.WebhookEventListener listener,
+            org.springframework.kafka.listener.CommonErrorHandler errorHandler,
+            org.springframework.kafka.listener.ContainerProperties.AckMode ackMode) {
+
+        org.springframework.kafka.listener.ContainerProperties containerProperties =
+                new org.springframework.kafka.listener.ContainerProperties(WEBHOOK_TOPICS);
+        containerProperties.setAckMode(ackMode);
+
+        org.springframework.kafka.listener.ConcurrentMessageListenerContainer<String,
+                com.ekyc.contracts.envelope.EventEnvelope> container =
+                new org.springframework.kafka.listener.ConcurrentMessageListenerContainer<>(
+                        webhookConsumerFactory, containerProperties);
+
+        container.setCommonErrorHandler(errorHandler);
+
+        container.setupMessageListener(
+                (org.springframework.kafka.listener.MessageListener<String,
+                        com.ekyc.contracts.envelope.EventEnvelope>) record ->
+                        listener.onEvent(record.value(), record.headers()));
+
+        return container;
     }
 }
