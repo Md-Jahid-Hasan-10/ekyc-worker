@@ -46,6 +46,20 @@ public class WebhookProperties {
     private long timeoutMillis = 10_000L;
 
     /**
+     * The API's base URL — where the worker reads the tenant's webhook endpoints from.
+     *
+     * <p><strong>THE WORKER HAS NO GRANT ON THE API'S {@code client} SCHEMA, AND MUST NOT
+     * HAVE ONE.</strong> The endpoint configuration is the API's, and the platform's
+     * boundary between the two deployables is a GRANT boundary, not a convention. So the
+     * worker reads the endpoints over the API's internal route rather than from the
+     * table.
+     *
+     * <p>The default is the compose service name, which is what the dev stack resolves
+     * it to.
+     */
+    private String apiBaseUrl = "http://api:8080";
+
+    /**
      * The development default secret, as a literal.
      *
      * <p>Named as a constant so the {@code prod} profile's guard compares against ONE
@@ -107,6 +121,24 @@ public class WebhookProperties {
      */
     public void setTimeoutMillis(long timeoutMillis) {
         this.timeoutMillis = timeoutMillis;
+    }
+
+    /**
+     * The API's base URL.
+     *
+     * @return the base URL
+     */
+    public String getApiBaseUrl() {
+        return apiBaseUrl;
+    }
+
+    /**
+     * Sets the API's base URL.
+     *
+     * @param apiBaseUrl the base URL
+     */
+    public void setApiBaseUrl(String apiBaseUrl) {
+        this.apiBaseUrl = apiBaseUrl;
     }
 
     /**

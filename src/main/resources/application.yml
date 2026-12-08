@@ -684,6 +684,20 @@ ekyc:
     tolerance-millis: ${EKYC_WEBHOOK_TOLERANCE_MS:300000}
     timeout-millis: ${EKYC_WEBHOOK_TIMEOUT_MS:10000}
 
+    # ---------------------------------------------------------------------------
+    # WHERE THE WORKER READS THE TENANT'S WEBHOOK ENDPOINTS FROM.
+    #
+    # The endpoint configuration lives in the API's `client` schema, and the
+    # worker has NO grant on it — that boundary is the architecture's, and it
+    # holds. So the lookup goes over the API's internal route, which the API
+    # restricts to the platform's own network by the socket's remote address.
+    #
+    # Set it to an empty value to turn the lookup OFF. The worker then reports
+    # no endpoints and delivers nothing — which is a visible, recoverable
+    # fact, rather than delivering a verdict to a URL nobody chose.
+    # ---------------------------------------------------------------------------
+    api-base-url: ${EKYC_WEBHOOK_API_BASE_URL:http://api:8080}
+
   # ---------------------------------------------------------------------------
   # The outbox publisher's poll interval.
   #
