@@ -31,27 +31,36 @@ jobs:
     name: Build, test, package
     runs-on: ubuntu-latest
 
-    services:
-      # The Docker daemon Testcontainers needs. The GitHub runner already has Docker,
-      # but Testcontainers talks to it through a socket, and the socket path has to be
-      # in the job's environment for the containers to start.
-      #
-      # NOTE: the Kafka and Postgres containers are NOT declared here. The
-      # integration tests start their OWN via Testcontainers — and they must, because
-      # they need `apache/kafka:3.9.0` with the specific KAFKA_LISTENERS override that
-      # makes Kafka 3.9 start (testcontainers-java#10093). A Kafka service declared
-      # here would be a different broker than the one the tests were written against,
-      # and a test that runs against a different broker than production proves nothing
-      # about production's broker.
-      docker:
-        image: docker:27-dind
-        options: >-
-          --privileged
-          --network host
-          --tls-enabled=false
-          --tlscacert=/etc/certs/ca.pem
-          --tlscert=/etc/certs/server.pem
-          --tlskey=/etc/certs/server.key
+    # NO `services:` BLOCK, AND THAT IS THE POINT.
+    #
+    # There was a `docker:27-dind` service container here, and it stopped the job from
+    # running at all. GitHub Actions passes `--tls-enabled=false --tlscacert=...` to
+    # `docker create` when it starts a service container, and the Docker CLI on the
+    # current runner rejects the flag:
+    #
+    #     unknown flag: --tls-enabled
+    #     ##[error]Exit code 125 returned from process: ... docker create ... docker:27-dind
+    #
+    # That is a failure in the "Initialize containers" step, so the job died BEFORE it
+    # checked out the code or ran a single test. It is not a test failure and it says
+    # nothing about the code — but it blocks the whole gate, which is the same effect.
+    #
+    # THE SERVICE WAS NOT NEEDED. The GitHub runner already runs a Docker daemon, and
+    # Testcontainers finds it by default: it walks the environment and the standard
+    # socket paths and connects to whichever daemon it finds. The API's own CI already
+    # works this way — it has no `services:` block at all, and its integration tests
+    # start their own Postgres and Redis through Testcontainers.
+    #
+    # So the fix is the same as the API's: delete the service, let Testcontainers use
+    # the runner's daemon.
+    #
+    # THE KAFKA AND POSTGRES CONTAINERS ARE NOT DECLARED HERE EITHER, and they must
+    # not be. The integration tests start their OWN via Testcontainers — and they must,
+    # because they need `apache/kafka:3.9.0` with the specific KAFKA_LISTENERS override
+    # that makes Kafka 3.9 start (testcontainers-java#10093). A Kafka service declared
+    # here would be a different broker than the one the tests were written against, and
+    # a test that runs against a different broker than production proves nothing about
+    # production's broker.
 
     steps:
       - name: Check out
