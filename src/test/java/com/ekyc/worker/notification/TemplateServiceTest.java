@@ -326,13 +326,16 @@ class TemplateServiceTest {
     @DisplayName("the template set carries every template the service can ask for")
     void theTemplateSetCarriesEveryTemplateTheServiceCanAskFor() {
         assertThat(templateService.templateKeys())
-                .as("the four decision templates, the branch alert and the resume link")
+                .as("the four decision templates, the branch alert and the TWO resume "
+                        + "links — the full one for the channels with room, and the short "
+                        + "one for the SMS, which does not have room")
                 .containsExactlyInAnyOrder(
                         NotificationTemplates.DECISION_APPROVED,
                         NotificationTemplates.DECISION_REJECTED,
                         NotificationTemplates.DECISION_MANUAL_REVIEW,
                         NotificationTemplates.BRANCH_ALERT,
-                        NotificationTemplates.RESUME_LINK);
+                        NotificationTemplates.RESUME_LINK,
+                        NotificationTemplates.RESUME_LINK_SHORT);
     }
 
     @Test
@@ -448,8 +451,15 @@ class TemplateServiceTest {
                         + "thing that lets the customer continue")
                 .isTrue();
 
+        assertThat(NotificationTemplates.builtIn().carriesCredential(
+                NotificationTemplates.RESUME_LINK_SHORT))
+                .as("the SHORT resume link carries the SAME token, so it is a credential "
+                        + "in exactly the same way")
+                .isTrue();
+
         for (String templateKey : templateService.templateKeys()) {
-            if (templateKey.equals(NotificationTemplates.RESUME_LINK)) {
+            if (templateKey.equals(NotificationTemplates.RESUME_LINK)
+                    || templateKey.equals(NotificationTemplates.RESUME_LINK_SHORT)) {
                 continue;
             }
             assertThat(NotificationTemplates.builtIn().carriesCredential(templateKey))
