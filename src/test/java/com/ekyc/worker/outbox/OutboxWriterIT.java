@@ -261,9 +261,12 @@ class OutboxWriterIT {
         writer(jdbc).write(envelope(eventId, clientId));
 
         assertThatThrownBy(() -> writer(jdbc).write(envelope(eventId, clientId)))
-                .as("event_id is UNIQUE in the outbox — that is what makes at-least-once "
-                        + "publishing safe, and it is enforced by Postgres rather than by "
-                        + "application code someone might forget to write")
+                .as("(event_id, topic) is UNIQUE in the outbox — that is what makes "
+                        + "at-least-once publishing safe, and it is enforced by Postgres "
+                        + "rather than by application code someone might forget to write. "
+                        + "The key is per-TOPIC because one event is published on two "
+                        + "topics — its own and audit.event — and the same event id on a "
+                        + "different topic is a different publication of the same fact.")
                 .hasMessageContaining("duplicate key");
     }
 
