@@ -48,9 +48,9 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.AcknowledgingMessageListener;
 import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
 import org.springframework.kafka.listener.ContainerProperties;
-import org.springframework.kafka.listener.MessageListener;
 import org.springframework.kafka.support.serializer.JsonSerializer;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -765,12 +765,19 @@ class AuditEventListenerIT {
                 new DltErrorHandlerConfig().dltRetryBackOff());
         container.setCommonErrorHandler(errorHandler);
 
-        container.setupMessageListener((MessageListener<String, EventEnvelope>) record -> {
-            if (handlerCalls != null) {
-                handlerCalls.incrementAndGet();
-            }
-            listener.onEvent(record.value(), record.headers());
-        });
+        // THE ACKNOWLEDGEMENT IS PART OF THE PATTERN UNDER TEST. The container runs under
+        // MANUAL_IMMEDIATE, so a listener that never acknowledges leaves the group's
+        // committed offset at `-`. The production container in
+        // {@code AuditConsumerConfig} acknowledges; this one must too, or the test would
+        // exercise a shape the production code does not use.
+        container.setupMessageListener((AcknowledgingMessageListener<String, EventEnvelope>)
+                (record, acknowledgment) -> {
+                    if (handlerCalls != null) {
+                        handlerCalls.incrementAndGet();
+                    }
+                    listener.onEvent(record.value(), record.headers());
+                    acknowledgment.acknowledge();
+                });
 
         container.start();
     }
@@ -793,10 +800,13 @@ class AuditEventListenerIT {
                 new DltErrorHandlerConfig().dltRetryBackOff());
         container.setCommonErrorHandler(errorHandler);
 
-        container.setupMessageListener((MessageListener<String, EventEnvelope>) record -> {
-            handlerCalls.incrementAndGet();
-            throw new IllegalStateException("the audit write failed");
-        });
+        // The failing listener NEVER acknowledges — that is the point. The offset must not
+        // advance for a message that was not handled, so the error handler owns it.
+        container.setupMessageListener((AcknowledgingMessageListener<String, EventEnvelope>)
+                (record, acknowledgment) -> {
+                    handlerCalls.incrementAndGet();
+                    throw new IllegalStateException("the audit write failed");
+                });
 
         container.start();
     }

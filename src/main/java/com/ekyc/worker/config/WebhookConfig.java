@@ -404,10 +404,27 @@ public class WebhookConfig {
 
         container.setCommonErrorHandler(errorHandler);
 
+        // THE ACKNOWLEDGEMENT IS NOT OPTIONAL — see the same adapter in
+        // {@code AuditConsumerConfig} for the full reasoning. The container runs under
+        // MANUAL_IMMEDIATE, and under a manual ack mode Spring commits an offset ONLY
+        // when the listener acknowledges the record.
+        //
+        // Measured on the running worker on 09 Dec 2026: this consumer's group
+        // CURRENT-OFFSET was `-` against a LOG-END-OFFSET of 3. Every message was
+        // delivered and every delivery row was written, and the group's committed offset
+        // never moved. On the next restart the whole topic would be replayed, with
+        // `shared.consumer_dedup` as the only thing standing between a replay and a
+        // duplicate bank callback.
+        //
+        // The acknowledgement happens AFTER the listener returns, so the offset advances
+        // only for a record that was actually handled. If the listener throws, the
+        // acknowledgement is never reached and the error handler owns the offset.
         container.setupMessageListener(
-                (org.springframework.kafka.listener.MessageListener<String,
-                        com.ekyc.contracts.envelope.EventEnvelope>) record ->
-                        listener.onEvent(record.value(), record.headers()));
+                (org.springframework.kafka.listener.AcknowledgingMessageListener<String,
+                        com.ekyc.contracts.envelope.EventEnvelope>) (record, acknowledgment) -> {
+                    listener.onEvent(record.value(), record.headers());
+                    acknowledgment.acknowledge();
+                });
 
         return container;
     }

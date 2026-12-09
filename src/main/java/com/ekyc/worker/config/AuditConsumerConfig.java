@@ -23,10 +23,10 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
+import org.springframework.kafka.listener.AcknowledgingMessageListener;
 import org.springframework.kafka.listener.CommonErrorHandler;
 import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
 import org.springframework.kafka.listener.ContainerProperties;
-import org.springframework.kafka.listener.MessageListener;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -379,8 +379,36 @@ public class AuditConsumerConfig {
 
         // The adapter is where the record becomes the listener's two arguments: the envelope
         // body, and the headers the correlation ID is read from.
-        container.setupMessageListener((MessageListener<String, EventEnvelope>) record ->
-                listener.onEvent(record.value(), record.headers()));
+        //
+        // THE ACKNOWLEDGEMENT IS NOT OPTIONAL. The container runs under MANUAL_IMMEDIATE
+        // (see {@link DltErrorHandlerConfig#workerAckMode()}), and under a manual ack mode
+        // Spring commits an offset ONLY when the listener acknowledges the record. A
+        // listener that never acknowledges leaves the consumer group's committed offset at
+        // `-` forever.
+        //
+        // Measured on the running worker on 09 Dec 2026: the audit consumer consumed every
+        // message on `audit.event` and wrote every audit row — and the group's
+        // CURRENT-OFFSET was still `-` against a LOG-END-OFFSET of 3. The message was
+        // processed and then, on the next restart, would be delivered again from the last
+        // committed position. `shared.consumer_dedup` absorbed the duplicate, so no second
+        // audit row appeared — but the deduplication was doing the work the offset commit
+        // should have done, which is not the same thing: the deduplication window is
+        // bounded and the replay is not.
+        //
+        // It also made `kafka_consumer_topic_records_lag` NaN, because the Kafka client
+        // computes that gauge from the COMMITTED offset — so `ekyc:kafka_consumer_lag:max`
+        // was NaN, and the two lag alerts (`KafkaConsumerLagHigh`,
+        // `KafkaConsumerLagGrowing`) could never fire. A consumer group that cannot report
+        // its own lag cannot be alerted on.
+        //
+        // The acknowledgement happens AFTER the listener returns, so the offset advances
+        // only for a record that was actually written. If the listener throws, the
+        // acknowledgement is never reached and the error handler owns the offset.
+        container.setupMessageListener((AcknowledgingMessageListener<String, EventEnvelope>)
+                (record, acknowledgment) -> {
+                    listener.onEvent(record.value(), record.headers());
+                    acknowledgment.acknowledge();
+                });
 
         return container;
     }

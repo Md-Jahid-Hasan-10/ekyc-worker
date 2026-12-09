@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Map;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -45,6 +47,8 @@ import org.springframework.context.annotation.Configuration;
  */
 @Configuration
 public class FlywayFactory {
+
+    private static final Logger log = LoggerFactory.getLogger(FlywayFactory.class);
 
     /**
      * The base path for a schema's migrations.
@@ -116,6 +120,50 @@ public class FlywayFactory {
     @ConditionalOnMissingBean(name = "workerMigrationRunner")
     public WorkerMigrationRunner workerMigrationRunner(Map<String, Flyway> schemaFlyways) {
         return new WorkerMigrationRunner(schemaFlyways);
+    }
+
+    /**
+     * Applies the worker's migrations on startup.
+     *
+     * <p><strong>WITHOUT THIS, THE WORKER STARTS AND CREATES ZERO TABLES.</strong> The runner
+     * bean exists and {@link WorkerMigrationRunner#migrateAll()} applies the migrations — but
+     * nothing called it. The worker started cleanly, connected to all ten schemas, and every
+     * scheduled job failed against a table that did not exist.
+     *
+     * <p>Measured on 09 Dec 2026, on a stack brought up from scratch: all nine worker-owned
+     * schemas reported zero tables, and the two SECURITY DEFINER discovery functions the
+     * jobs call — {@code audit.distinct_client_ids()} and {@code webhook.due_client_ids()} —
+     * did not exist. The worker's error count was continuous; applying the same migrations by
+     * hand took it to zero, and every Prometheus recording rule went from empty to
+     * {@code health=ok}.
+     *
+     * <p>The API's own {@code FlywayFactory} carries the same wiring, and its javadoc names
+     * this defect as one it was fixed for. The pattern is the one the API proved.
+     *
+     * <p><strong>WHY AN {@code ApplicationRunner} AND NOT A {@code @PostConstruct}.</strong> A
+     * {@code @PostConstruct} on the runner bean would fire while the context is still being
+     * built — before the datasources are fully initialised, and before the application is
+     * ready to serve. An {@code ApplicationRunner} fires after the context has refreshed and
+     * the web server is listening, which is the right moment: the schema is in place before
+     * the first scheduled job can run against it.
+     *
+     * <p><strong>WHY A FAILURE HERE FAILS THE STARTUP.</strong> A migration that cannot be
+     * applied means the worker cannot serve. Starting anyway would produce a worker that
+     * answers {@code /actuator/health} UP while every scheduled job fails — which is exactly
+     * the failure mode MASTER.md warns about: "the API looks healthy, the worker looks
+     * healthy, the product silently loses events".
+     *
+     * <p><strong>WHY IT RUNS AS THE OWNER.</strong> The migration needs DDL rights that the
+     * application roles deliberately do not have. See the class javadoc.
+     */
+    @Bean
+    @ConditionalOnMissingBean(name = "workerSchemaMigrationApplicationRunner")
+    public org.springframework.boot.ApplicationRunner workerSchemaMigrationApplicationRunner(
+            WorkerMigrationRunner runner) {
+        return args -> {
+            List<String> migrated = runner.migrateAll();
+            log.info("Applied migrations for {} schema(s): {}", migrated.size(), migrated);
+        };
     }
 
     /**
