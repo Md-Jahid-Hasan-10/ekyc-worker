@@ -222,11 +222,24 @@ public class AuditService implements AuditEventWriter {
         long sequenceNumber = tail == null ? 1L : tail.sequenceNumber() + 1;
         String previousHash = tail == null ? AuditHashChain.GENESIS_HASH : tail.eventHash();
 
+        // THE TIMESTAMP IS TRUNCATED TO THE PRECISION THE COLUMN WILL HOLD, AND THE
+        // SAME TRUNCATED VALUE IS BOTH HASHED AND STORED.
+        //
+        // The envelope's `occurredAt` can carry nanoseconds; Postgres's `timestamptz`
+        // holds microseconds. Hashing the in-memory value while storing the truncated
+        // one makes the verifier recompute the hash over a different string, and every
+        // such event is reported as tampered with. The chain stops at the first break,
+        // so 366 broken rows were reported as one.
+        //
+        // See AuditEvent.occurredAtAsStored for the measurement.
+        java.time.Instant occurredAt = event.occurredAtAsStored();
+
         String eventHash = hashChain.eventHash(
                 event,
                 sequenceNumber,
                 previousHash,
-                canonicalPayload);
+                canonicalPayload,
+                occurredAt);
 
         jdbc.update(
                 INSERT_SQL,
@@ -244,7 +257,9 @@ public class AuditService implements AuditEventWriter {
                 event.actorId(),
                 canonicalPayload,
                 payloadHash,
-                Timestamp.from(event.occurredAt()),
+                // The SAME truncated value that was hashed above. Storing the untruncated
+                // one here would reintroduce the mismatch this fix removes.
+                Timestamp.from(occurredAt),
                 event.correlationId(),
                 previousHash,
                 eventHash);

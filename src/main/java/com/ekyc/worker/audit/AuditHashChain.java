@@ -251,6 +251,43 @@ public class AuditHashChain {
             String previousHash,
             String canonicalPayloadJson) {
         return eventHash(
+                event,
+                sequenceNumber,
+                previousHash,
+                canonicalPayloadJson,
+                event.occurredAt());
+    }
+
+    /**
+     * The chain hash of one event, with the timestamp given explicitly.
+     *
+     * <p>This is the form the write path uses, and the reason it exists: the timestamp
+     * that is HASHED must be the timestamp that will be STORED, and the stored timestamp
+     * is the one the database's precision will hold.
+     *
+     * <p>Postgres's {@code timestamptz} keeps microseconds. An envelope's
+     * {@code occurredAt} can carry nanoseconds. Hashing the envelope's value and storing
+     * the truncated one makes the verifier recompute the hash over a different string, and
+     * the event is reported as tampered with — for 366 consecutive rows, all of them
+     * intact, all of them false alarms.
+     *
+     * <p>Measured on 09 Dec 2026 against the running platform. See
+     * {@link AuditEvent#occurredAtAsStored()}.
+     *
+     * @param event                the event
+     * @param sequenceNumber       the event's allocated position
+     * @param previousHash         the previous event's hash, or {@link #GENESIS_HASH}
+     * @param canonicalPayloadJson the canonical payload JSON
+     * @param occurredAt           the timestamp AT STORAGE PRECISION
+     * @return the lowercase hex digest
+     */
+    public String eventHash(
+            AuditEvent event,
+            long sequenceNumber,
+            String previousHash,
+            String canonicalPayloadJson,
+            java.time.Instant occurredAt) {
+        return eventHash(
                 previousHash,
                 event.clientId(),
                 sequenceNumber,
@@ -258,7 +295,7 @@ public class AuditHashChain {
                 event.actorTypeOrSystem(),
                 event.actorId(),
                 canonicalPayloadJson,
-                event.occurredAt() == null ? "" : event.occurredAt().toString());
+                occurredAt == null ? "" : occurredAt.toString());
     }
 
     /**

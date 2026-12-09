@@ -1,6 +1,7 @@
 package com.ekyc.worker.audit;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Map;
 import java.util.UUID;
 
@@ -61,5 +62,35 @@ public record AuditEvent(
      */
     public String actorTypeOrSystem() {
         return actorType == null || actorType.isBlank() ? SYSTEM_ACTOR_TYPE : actorType;
+    }
+
+    /**
+     * The event's timestamp at the precision the database will STORE it.
+     *
+     * <p><strong>WHY THIS EXISTS.</strong> The envelope's {@code occurredAt} is a JSON
+     * timestamp, and JSON keeps whatever the producer wrote — which can be nanoseconds.
+     * Postgres's {@code timestamptz} keeps MICROSECONDS. So the instant in memory and the
+     * instant in the column are not the same string, and the hash chain covers the
+     * timestamp: hashing the in-memory value and verifying against the stored one compares
+     * two different strings and every such event is reported as tampered with.
+     *
+     * <p>Measured on 09 Dec 2026: 366 consecutive events written by the API's
+     * session-abandonment sweep carried {@code occurredAt = "2026-12-09T16:33:28.449144046Z"};
+     * the column stored {@code 2026-12-09 16:33:28.449144+00}; recomputing the hash with
+     * the stored (microsecond) form did not reproduce the stored hash, and recomputing it
+     * with the original (nanosecond) form did. Every one of those rows was a false
+     * "BROKEN", and the verification stops at the first break, so it reported one broken
+     * row and hid the other 365.
+     *
+     * <p>The older {@code audit.recorded} events have millisecond precision, which survives
+     * the round trip unchanged — which is exactly why the defect stayed hidden until an
+     * event with sub-millisecond precision was published.
+     *
+     * <p><strong>WHY TRUNCATION AND NOT ROUNDING.</strong> Postgres truncates; rounding
+     * would make the in-memory value differ from the stored one in the other direction,
+     * which is the same defect with a different sign.
+     */
+    public Instant occurredAtAsStored() {
+        return occurredAt == null ? null : occurredAt.truncatedTo(ChronoUnit.MICROS);
     }
 }
