@@ -60,6 +60,83 @@ public class AuditHashChain {
     public static final String GENESIS_HASH = "0".repeat(64);
 
     /**
+     * The precision the {@code occurred_at} column can hold, and therefore the precision
+     * the hash may cover.
+     *
+     * <p>{@code timestamptz} stores microseconds. Postgres does not store the bytes it is
+     * given — it converts the value to its own internal representation and re-serialises
+     * it on the way out — and that conversion is LOSSY for anything finer.
+     */
+    private static final java.time.temporal.ChronoUnit STORED_PRECISION =
+            java.time.temporal.ChronoUnit.MICROS;
+
+    /**
+     * The instant as it will be STORED, and therefore as it must be hashed.
+     *
+     * <p><strong>WHY THIS EXISTS — MEASURED, NOT ASSUMED.</strong> The chain's contract is
+     * "the hash is recomputable from the row's own columns". The verifier does exactly
+     * that: it re-reads {@code occurred_at} from the table and re-hashes it. So the value
+     * that is hashed and the value that is stored have to be THE SAME VALUE — and for a
+     * while they were not.
+     *
+     * <p>The event arrives from Kafka with a nanosecond-precision instant:
+     *
+     * <pre>
+     *   envelope.occurredAt = 2026-12-10T09:31:06.543696889Z
+     *   hashed as            2026-12-10T09:31:06.543696889Z
+     *   stored as            2026-12-10T09:31:06.543697     ← ROUNDED, by Postgres
+     *   re-read as           2026-12-10T09:31:06.543697Z     ← 6 digits, not 9
+     * </pre>
+     *
+     * <p>The stored value is what the verifier re-hashes, and it is not the value that was
+     * hashed. So EVERY chain in EVERY tenant failed to verify, and the failure reported
+     * itself as tamper evidence:
+     *
+     * <pre>
+     *   ERROR audit chain verification FAILED: client 25a94f38-… —
+     *   the event hash does not match the event's contents:
+     *   the event at sequence 1 was altered (broken at sequence 1)
+     * </pre>
+     *
+     * <p>Nothing had been altered. The verifier was reading a lossy column and comparing it
+     * against a lossless hash. This is the worst kind of false positive: a tamper alarm
+     * that fires on an untouched chain trains everyone to ignore the alarm, and the one
+     * real tamper is then ignored too.
+     *
+     * <p><strong>WHY TRUNCATION, AND NOT A COPY OF POSTGRES'S ROUNDING.</strong> Postgres
+     * rounds fractional seconds half-to-EVEN when it converts to its internal
+     * representation. Mirroring that rule in Java would work, and it would also couple the
+     * hash contract to a rounding behaviour that is an implementation detail of one
+     * database version — the same mistake {@link #canonicaliseStoredPayload} exists to
+     * avoid, in a different guise. A future Postgres that changed the rule would silently
+     * invalidate every chain in the platform.
+     *
+     * <p>Truncation has no such dependency. A value already at microsecond precision
+     * round-trips through {@code timestamptz} EXACTLY — there is nothing left for the
+     * database to round — so the stored value and the hashed value are the same value by
+     * construction, whatever the database does with the parts it cannot represent.
+     *
+     * <p><strong>WHY TRUNCATION AND NOT ROUNDING.</strong> Truncation is also the
+     * conservative direction: it moves the timestamp EARLIER or leaves it, never later. A
+     * chain's sequence numbers and the chain's timestamps both increase, and truncation
+     * preserves that ordering exactly.
+     *
+     * <p><strong>WHAT THIS DOES NOT FIX.</strong> Rows written before this change were
+     * hashed with the nanosecond instant, and no rewrite of them can make them verify —
+     * the information needed to do it was never stored. They stay in the chain (their
+     * LINKS are intact; only their recomputation fails), and the verifier reports them as
+     * broken. That is the honest answer: a chain written with a lossy hash input cannot
+     * be verified, and pretending otherwise would be the false "valid" this whole
+     * mechanism exists to prevent.
+     *
+     * @param occurredAt the instant as it arrived, at any precision
+     * @return the same instant at the precision the database can hold
+     */
+    public java.time.Instant storedPrecision(java.time.Instant occurredAt) {
+        return occurredAt == null ? null : occurredAt.truncatedTo(STORED_PRECISION);
+    }
+
+    /**
      * The field separator in the canonical hash input.
      *
      * <p>A separator that cannot appear in any of the fields, so that two different field
@@ -251,6 +328,41 @@ public class AuditHashChain {
             String previousHash,
             String canonicalPayloadJson) {
         return eventHash(
+                event,
+                sequenceNumber,
+                previousHash,
+                canonicalPayloadJson,
+                storedPrecision(event.occurredAt()));
+    }
+
+    /**
+     * The chain hash of one event, with the event's own fields read off it and the
+     * timestamp given explicitly.
+     *
+     * <p><strong>WHY THE TIMESTAMP IS A PARAMETER AND NOT TAKEN FROM THE EVENT.</strong>
+     * The write path must hash the instant it is going to STORE, and the stored instant is
+     * the event's instant at the database's precision — not the event's instant as it
+     * arrived. Passing it in makes the caller responsible for the value that will be
+     * persisted, which is the only way the "recomputable from the row's own columns"
+     * contract can hold.
+     *
+     * <p>See {@link #storedPrecision} for what happens when it does not.
+     *
+     * @param event                the event
+     * @param sequenceNumber       the event's allocated position
+     * @param previousHash         the previous event's hash, or {@link #GENESIS_HASH}
+     * @param canonicalPayloadJson the canonical payload JSON
+     * @param occurredAt           when the event happened, at the precision it will be
+     *                             stored at
+     * @return the lowercase hex digest
+     */
+    public String eventHash(
+            AuditEvent event,
+            long sequenceNumber,
+            String previousHash,
+            String canonicalPayloadJson,
+            java.time.Instant occurredAt) {
+        return eventHash(
                 previousHash,
                 event.clientId(),
                 sequenceNumber,
@@ -258,7 +370,7 @@ public class AuditHashChain {
                 event.actorTypeOrSystem(),
                 event.actorId(),
                 canonicalPayloadJson,
-                event.occurredAt() == null ? "" : event.occurredAt().toString());
+                occurredAt == null ? "" : occurredAt.toString());
     }
 
     /**
