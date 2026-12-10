@@ -216,23 +216,26 @@ public class AuditService implements AuditEventWriter {
         String canonicalPayload = hashChain.canonicalPayloadJson(event.payload());
         String payloadHash = hashChain.payloadHash(canonicalPayload);
 
+        // THE TIMESTAMP THE HASH COVERS IS THE TIMESTAMP THAT IS STORED.
+        //
+        // The chain's contract is "the hash is recomputable from the row's own columns",
+        // and the verifier re-reads `occurred_at` to recompute it. So the two values must
+        // be THE SAME VALUE — not merely close, and not merely the same instant.
+        //
+        // `timestamptz` holds microseconds, and the event arrives from Kafka with
+        // nanoseconds. Hashing the nanosecond instant and storing the microsecond one
+        // made EVERY chain fail to verify, and the failure reported itself as tamper
+        // evidence on an untouched chain.
+        //
+        // See AuditHashChain.storedPrecision for the measurement and for why this is
+        // truncation rather than a copy of Postgres's rounding rule.
+        java.time.Instant occurredAt = hashChain.storedPrecision(event.occurredAt());
+
         // The tail, read under the lock. Both values come from the same row.
         ChainTail tail = readTail(event.clientId());
 
         long sequenceNumber = tail == null ? 1L : tail.sequenceNumber() + 1;
         String previousHash = tail == null ? AuditHashChain.GENESIS_HASH : tail.eventHash();
-
-        // THE TIMESTAMP IS TRUNCATED TO THE PRECISION THE COLUMN WILL HOLD, AND THE
-        // SAME TRUNCATED VALUE IS BOTH HASHED AND STORED.
-        //
-        // The envelope's `occurredAt` can carry nanoseconds; Postgres's `timestamptz`
-        // holds microseconds. Hashing the in-memory value while storing the truncated
-        // one makes the verifier recompute the hash over a different string, and every
-        // such event is reported as tampered with. The chain stops at the first break,
-        // so 366 broken rows were reported as one.
-        //
-        // See AuditEvent.occurredAtAsStored for the measurement.
-        java.time.Instant occurredAt = event.occurredAtAsStored();
 
         String eventHash = hashChain.eventHash(
                 event,
@@ -257,8 +260,6 @@ public class AuditService implements AuditEventWriter {
                 event.actorId(),
                 canonicalPayload,
                 payloadHash,
-                // The SAME truncated value that was hashed above. Storing the untruncated
-                // one here would reintroduce the mismatch this fix removes.
                 Timestamp.from(occurredAt),
                 event.correlationId(),
                 previousHash,
@@ -455,6 +456,11 @@ public class AuditService implements AuditEventWriter {
             }
 
             // 2. The row's own hash, recomputed from its own columns.
+            //
+            // The timestamp is normalised to the column's precision before it is hashed,
+            // so the verifier's input is the stored precision even if the JDBC driver
+            // hands back a finer one. The writer hashed the stored precision — see
+            // AuditHashChain.storedPrecision — and the two sides must agree exactly.
             String expectedEventHash = hashChain.eventHash(
                     link.previousHash() == null ? AuditHashChain.GENESIS_HASH : link.previousHash(),
                     link.clientId(),
@@ -463,7 +469,9 @@ public class AuditService implements AuditEventWriter {
                     link.actorType(),
                     link.actorId(),
                     canonicalStoredPayload,
-                    link.occurredAt() == null ? "" : link.occurredAt().toString());
+                    link.occurredAt() == null
+                            ? ""
+                            : hashChain.storedPrecision(link.occurredAt()).toString());
             if (!expectedEventHash.equals(link.eventHash())) {
                 return VerificationResult.broken(
                         "the event hash does not match the event's contents: the event at "

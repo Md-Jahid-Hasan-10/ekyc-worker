@@ -313,6 +313,94 @@ class AuditHashChainIT {
     }
 
     // ---------------------------------------------------------------------
+    // Case 7 — a timestamp finer than the database can hold still verifies.
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName("CASE 7: an event with a NANOSECOND timestamp produces a chain that verifies")
+    void case7ANanosecondTimestampStillVerifies() {
+        UUID clientId = UUID.randomUUID();
+
+        // THE TIMESTAMP IS THE POINT OF THIS CASE.
+        //
+        // Every other case in this file uses "2026-12-01T10:15:00Z" — a WHOLE SECOND —
+        // and that is why the suite was green while every production chain reported
+        // itself as tampered with. A whole second round-trips through `timestamptz`
+        // exactly, so the writer's timestamp and the verifier's re-read timestamp were
+        // the same string and the hash matched. The moment the instant carried a
+        // sub-second component, the two diverged.
+        //
+        // The event arrives from Kafka with nanosecond precision. `timestamptz` holds
+        // microseconds. So the writer hashed 2026-12-01T10:15:00.123456789Z, Postgres
+        // stored 2026-12-01T10:15:00.123457, and the verifier re-hashed the stored value
+        // against the stored hash — which did not match, on an untouched chain.
+        //
+        // The failure mode is the dangerous one: it reported TAMPER EVIDENCE.
+        transactionTemplate().executeWithoutResult(status -> {
+            setTenantContext(clientId);
+            new AuditService(auditConsumerJdbcTemplate(), new AuditHashChain(MAPPER))
+                    .append(nanosecondEvent(clientId));
+        });
+
+        AuditService.VerificationResult result = verify(clientId, 1, 1);
+
+        assertThat(result.valid())
+                .as("a chain written from a nanosecond-precision instant must still verify. "
+                        + "The writer and the verifier must agree on the PRECISION of the "
+                        + "timestamp as well as on its value — the database cannot store "
+                        + "nanoseconds, so the value that is hashed must be the value that "
+                        + "is stored")
+                .isTrue();
+        assertThat(result.verifiedCount()).isEqualTo(1);
+        assertThat(result.reason()).isNull();
+    }
+
+    @Test
+    @DisplayName("CASE 7b: the STORED timestamp is at the precision the hash covers")
+    void case7bTheStoredTimestampMatchesTheHashedPrecision() {
+        UUID clientId = UUID.randomUUID();
+
+        transactionTemplate().executeWithoutResult(status -> {
+            setTenantContext(clientId);
+            new AuditService(auditConsumerJdbcTemplate(), new AuditHashChain(MAPPER))
+                    .append(nanosecondEvent(clientId));
+        });
+
+        // The stored value and the hashed value must be THE SAME VALUE — not merely the
+        // same instant, and not merely within a microsecond. Read it back the way the
+        // verifier reads it, and compare the exact string the hash covers.
+        //
+        // The read runs INSIDE the tenant context, because the audit table has FORCE ROW
+        // LEVEL SECURITY: without it the row is invisible and the query returns nothing —
+        // which would look like "no row was written" rather than "the read was denied".
+        String storedOccurredAt = transactionTemplate().execute(status -> {
+            setTenantContext(clientId);
+            return auditConsumerJdbcTemplate().queryForObject(
+                    "SELECT occurred_at::text FROM audit.audit_events "
+                            + "WHERE client_id = ? AND sequence_number = 1",
+                    (rs, rowNum) -> rs.getString(1),
+                    clientId);
+        });
+
+        AuditService.VerificationResult result = verify(clientId, 1, 1);
+
+        assertThat(result.valid()).isTrue();
+        assertThat(storedOccurredAt)
+                .as("the stored timestamp must carry microseconds and no finer — the "
+                        + "precision the hash covers")
+                .isNotNull()
+                .matches("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?[+-]\\d{2}(:\\d{2})?");
+
+        // The precise claim: the stored value is the TRUNCATED one — .543696 — not the
+        // ROUNDED one Postgres would have produced from the original .543696889. That is
+        // what makes the stored value and the hashed value the same string.
+        assertThat(storedOccurredAt)
+                .as("the stored timestamp must be the TRUNCATED instant, so that the value "
+                        + "the hash covers and the value that is stored are the SAME value")
+                .contains(".543696");
+    }
+
+    // ---------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------
 
@@ -397,6 +485,33 @@ class AuditHashChainIT {
                 "user-42",
                 "corr-" + UUID.randomUUID(),
                 Instant.parse("2026-12-01T10:15:00Z").plusSeconds(index),
+                payload);
+    }
+
+    /**
+     * An event whose timestamp carries NANOSECONDS — finer than the database can hold.
+     *
+     * <p>This is the shape every real event has: the API's clock produces an
+     * {@code Instant} with nanosecond precision, and it travels to the worker through
+     * Kafka in that form. The {@code timestamptz} column it lands in cannot hold it.
+     *
+     * @param clientId the tenant
+     * @return the event
+     */
+    private AuditEvent nanosecondEvent(UUID clientId) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("sessionId", "b4695d00-1d17-4089-87fa-f47d9ff9613b");
+        payload.put("customerReference", "LIVE-1796895066");
+
+        return new AuditEvent(
+                UUID.randomUUID(),
+                "session.created",
+                clientId,
+                null,
+                null,
+                "corr-" + UUID.randomUUID(),
+                // The exact instant from the live failure: nine fractional digits.
+                Instant.parse("2026-12-10T09:31:06.543696889Z"),
                 payload);
     }
 
